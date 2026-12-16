@@ -1,0 +1,6 @@
+include LICENSE
+include README.md
+include CITATION.cff
+include src/chiasm_core/*.hpp
+include src/chiasm_core/*.cpp
+recursive-include tests *.py

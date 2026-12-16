@@ -1,0 +1,27 @@
+name: Publish Python Package to PyPI
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system htslib
+        run: sudo apt-get update && sudo apt-get install -y libhts-dev zlib1g-dev
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build and verify distributions
+        run: |
+          python3 -m pip install --upgrade pip build twine
+          python3 -W error -m build
+          twine check --strict dist/*
+      - name: Publish to PyPI via Trusted Publisher
+        uses: pypa/gh-action-pypi-publish@release/v1

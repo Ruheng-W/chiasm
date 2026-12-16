@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=77.0", "pybind11>=2.11"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chiasm"
+version = "1.1.0"
+description = "Unified zero-tuning SNP, indel, mosaic, and structural variant caller across short and long reads."
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Alexander Tarashansky", email = "alec@openevidence.com" },
+]
+keywords = [
+    "genomics",
+    "variant-calling",
+    "structural-variants",
+    "haplotype-phasing",
+    "long-reads",
+    "short-reads",
+    "bioinformatics",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+dependencies = [
+    "numpy>=1.23",
+]
+
+[project.optional-dependencies]
+cuda = ["cupy-cuda12x>=12.0"]
+dev = ["pytest>=7.0", "pysam>=0.21"]
+
+[project.scripts]
+chiasm = "chiasm.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "python"}
+
+[tool.setuptools.packages.find]
+where = ["python"]
