@@ -6,11 +6,13 @@
 #include "cavity_phase.hpp"
 #include "sv_flow.hpp"
 #include "caller.hpp"
+#include "native_align.hpp"
+#include "trio_joint.hpp"
 
 namespace py = pybind11;
 
 PYBIND11_MODULE(_core, m) {
-    m.doc() = "CHIASM native C++20/OpenMP unified variant and structural variant calling core";
+    m.doc() = "CHIASM native C++20/OpenMP unified variant, SV, aligner, and joint trio calling core";
 
     py::class_<chiasm::ChannelModel>(m, "ChannelModel")
         .def(py::init<>())
@@ -66,6 +68,58 @@ PYBIND11_MODULE(_core, m) {
         .def_readonly("gq", &chiasm::AlleleScore::gq)
         .def_readonly("is_mosaic", &chiasm::AlleleScore::is_mosaic);
 
+    py::class_<chiasm::AlignStats>(m, "AlignStats")
+        .def_readonly("n_queries", &chiasm::AlignStats::n_queries)
+        .def_readonly("n_mapped", &chiasm::AlignStats::n_mapped)
+        .def_readonly("n_primary", &chiasm::AlignStats::n_primary)
+        .def_readonly("n_supplementary", &chiasm::AlignStats::n_supplementary)
+        .def_readonly("elapsed_s", &chiasm::AlignStats::elapsed_s)
+        .def("to_dict", [](const chiasm::AlignStats& s) {
+            py::dict d;
+            d["n_queries"] = s.n_queries;
+            d["n_mapped"] = s.n_mapped;
+            d["n_primary"] = s.n_primary;
+            d["n_supplementary"] = s.n_supplementary;
+            d["elapsed_s"] = s.elapsed_s;
+            return d;
+        });
+
+    py::class_<chiasm::TrioJointSummary>(m, "TrioJointSummary")
+        .def_readonly("n_total_calls", &chiasm::TrioJointSummary::n_total_calls)
+        .def_readonly("n_snp", &chiasm::TrioJointSummary::n_snp)
+        .def_readonly("n_mnv", &chiasm::TrioJointSummary::n_mnv)
+        .def_readonly("n_indel", &chiasm::TrioJointSummary::n_indel)
+        .def_readonly("n_sv", &chiasm::TrioJointSummary::n_sv)
+        .def_readonly("n_asm_and_read", &chiasm::TrioJointSummary::n_asm_and_read)
+        .def_readonly("n_asm_only", &chiasm::TrioJointSummary::n_asm_only)
+        .def_readonly("n_read_only", &chiasm::TrioJointSummary::n_read_only)
+        .def_readonly("n_paternal", &chiasm::TrioJointSummary::n_paternal)
+        .def_readonly("n_maternal", &chiasm::TrioJointSummary::n_maternal)
+        .def_readonly("n_both", &chiasm::TrioJointSummary::n_both)
+        .def_readonly("n_denovo", &chiasm::TrioJointSummary::n_denovo)
+        .def_readonly("n_mendelian_violation", &chiasm::TrioJointSummary::n_mendelian_violation)
+        .def_readonly("n_untransmitted", &chiasm::TrioJointSummary::n_untransmitted)
+        .def_readonly("elapsed_s", &chiasm::TrioJointSummary::elapsed_s)
+        .def("to_dict", [](const chiasm::TrioJointSummary& s) {
+            py::dict d;
+            d["n_total_calls"] = s.n_total_calls;
+            d["n_snp"] = s.n_snp;
+            d["n_mnv"] = s.n_mnv;
+            d["n_indel"] = s.n_indel;
+            d["n_sv"] = s.n_sv;
+            d["n_asm_and_read"] = s.n_asm_and_read;
+            d["n_asm_only"] = s.n_asm_only;
+            d["n_read_only"] = s.n_read_only;
+            d["n_paternal"] = s.n_paternal;
+            d["n_maternal"] = s.n_maternal;
+            d["n_both"] = s.n_both;
+            d["n_denovo"] = s.n_denovo;
+            d["n_mendelian_violation"] = s.n_mendelian_violation;
+            d["n_untransmitted"] = s.n_untransmitted;
+            d["elapsed_s"] = s.elapsed_s;
+            return d;
+        });
+
     m.def("calibrate_channel", &chiasm::calibrate_channel,
           py::arg("bam_path"), py::arg("ref_path"), py::arg("region") = "");
 
@@ -95,6 +149,73 @@ PYBIND11_MODULE(_core, m) {
     }, py::arg("bam_path"), py::arg("ref_path"), py::arg("out_vcf"),
        py::arg("region") = "", py::arg("sample_name") = "SAMPLE",
        py::arg("threads") = 4, py::arg("paradigm") = "unified", py::arg("verbose") = false);
+
+    m.def("native_align", [](const std::string& ref_fasta,
+                             const std::string& query_path,
+                             const std::string& out_bam,
+                             const std::string& sample_name,
+                             int hp_tag,
+                             bool is_assembly,
+                             int threads) {
+        py::gil_scoped_release release;
+        return chiasm::native_align_to_bam(ref_fasta, query_path, out_bam, sample_name, hp_tag, is_assembly, threads, nullptr);
+    }, py::arg("ref_fasta"), py::arg("query_path"), py::arg("out_bam"),
+       py::arg("sample_name") = "SAMPLE", py::arg("hp_tag") = 0,
+       py::arg("is_assembly") = false, py::arg("threads") = 8);
+
+    // Batch native alignment reusing a SINGLE reference minimizer index across hap1, hap2, proband, maternal, paternal!
+    m.def("native_align_batch", [](const std::string& ref_fasta,
+                                   const std::vector<std::tuple<std::string, std::string, std::string, int, bool>>& jobs,
+                                   int threads) {
+        py::gil_scoped_release release;
+        chiasm::align_detail::MinimizerIndex idx;
+        idx.build(ref_fasta, std::max(1, threads));
+        std::vector<chiasm::AlignStats> results;
+        results.reserve(jobs.size());
+        for (const auto& j : jobs) {
+            const auto& [qpath, obam, sname, hp, is_asm] = j;
+            results.push_back(chiasm::native_align_to_bam(ref_fasta, qpath, obam, sname, hp, is_asm, threads, &idx));
+        }
+        return results;
+    }, py::arg("ref_fasta"), py::arg("jobs"), py::arg("threads") = 8);
+
+    m.def("run_trio_joint", [](const std::string& ref_path,
+                               const std::string& hap1_bam,
+                               const std::string& hap2_bam,
+                               const std::string& proband_bam,
+                               const std::string& maternal_bam,
+                               const std::string& paternal_bam,
+                               const std::string& out_vcf,
+                               const std::string& region,
+                               const std::string& proband_name,
+                               const std::string& maternal_name,
+                               const std::string& paternal_name,
+                               bool assembly_is_trio_binned,
+                               int threads,
+                               bool verbose) {
+        chiasm::TrioJointConfig cfg;
+        cfg.ref_path = ref_path;
+        cfg.hap1_bam = hap1_bam;
+        cfg.hap2_bam = hap2_bam;
+        cfg.proband_bam = proband_bam;
+        cfg.maternal_bam = maternal_bam;
+        cfg.paternal_bam = paternal_bam;
+        cfg.out_vcf = out_vcf;
+        cfg.region = region;
+        cfg.proband_name = proband_name;
+        cfg.maternal_name = maternal_name;
+        cfg.paternal_name = paternal_name;
+        cfg.assembly_is_trio_binned = assembly_is_trio_binned;
+        cfg.threads = threads;
+        cfg.verbose = verbose;
+        py::gil_scoped_release release;
+        return chiasm::run_trio_joint_call(cfg);
+    }, py::arg("ref_path"), py::arg("hap1_bam"), py::arg("hap2_bam"),
+       py::arg("proband_bam"), py::arg("maternal_bam") = "", py::arg("paternal_bam") = "",
+       py::arg("out_vcf") = "", py::arg("region") = "",
+       py::arg("proband_name") = "PROBAND", py::arg("maternal_name") = "MATERNAL",
+       py::arg("paternal_name") = "PATERNAL", py::arg("assembly_is_trio_binned") = false,
+       py::arg("threads") = 8, py::arg("verbose") = false);
 
     m.def("log_betabinom", &chiasm::log_betabinom);
     m.def("log_sfbb_null", &chiasm::log_sfbb_null);

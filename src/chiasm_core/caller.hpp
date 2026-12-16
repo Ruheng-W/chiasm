@@ -1406,7 +1406,19 @@ inline ChunkResult process_chunk(
     return out;
 }
 
-inline int run_chiasm_call(const CallConfig& cfg) {
+
+struct CollectedCalls {
+    ChannelModel cm;
+    std::vector<VcfRecord> calls;
+    std::vector<std::pair<std::string, int64_t>> contigs;
+    int64_t total_cov_bases = 0;
+    bool germ_gate_open = false;
+    bool sv_gate_open = false;
+    double elapsed_s = 0.0;
+};
+
+inline CollectedCalls collect_chiasm_calls(const CallConfig& cfg) {
+    CollectedCalls col;
     double t0 = omp_get_wtime();
     if (cfg.verbose) {
         std::cerr << "[CHIASM] Pass 0: Self-calibrating channel model from " << cfg.bam_path << "...\n";
@@ -1626,10 +1638,26 @@ inline int run_chiasm_call(const CallConfig& cfg) {
         return a.alt < b.alt;
     });
 
+
+    col.cm = cm;
+    col.calls = std::move(final_calls);
+    col.contigs = std::move(contigs);
+    col.total_cov_bases = total_cov_bases;
+    col.germ_gate_open = (snp_gate.gate_open || indel_gate.gate_open);
+    col.sv_gate_open = sv_gate.gate_open;
+    col.elapsed_s = omp_get_wtime() - t0;
+    return col;
+}
+
+inline int run_chiasm_call(const CallConfig& cfg) {
+    double t0 = omp_get_wtime();
+    auto col = collect_chiasm_calls(cfg);
+    const auto& contigs = col.contigs;
+    const auto& final_calls = col.calls;
     std::ofstream ofs(cfg.out_vcf);
     if (!ofs) throw std::runtime_error("Cannot open output VCF: " + cfg.out_vcf);
     ofs << "##fileformat=VCFv4.3\n";
-    ofs << "##source=CHIASM-v1.2.1\n";
+    ofs << "##source=CHIASM-v1.3.0\n";
     for (const auto& c : contigs) {
         ofs << "##contig=<ID=" << c.first << ",length=" << c.second << ">\n";
     }

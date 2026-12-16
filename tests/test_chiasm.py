@@ -33,7 +33,7 @@ def _write_bam(tmp_path, fname, chrom, clen, reads_fn, fmt="bam", ref_fa=None):
 
 
 def test_version_and_api():
-    assert chiasm.__version__ == "1.2.1"
+    assert chiasm.__version__ == "1.3.0"
     assert callable(chiasm.call_variants)
     assert callable(chiasm.calibrate_channel)
 
@@ -330,7 +330,7 @@ def test_regression_v110_pl_gt_zero_readname_perm160x_and_single_strand_clip(tmp
 
 @pytest.mark.skipif(not HAS_PYSAM, reason='pysam required')
 def test_regression_v120_base_hp_fallback_score_locus_and_cigar_seek(tmp_path):
-    """Regression tests for v1.2.1: sparse HP base fallback, exact public score_locus,
+    """Regression tests for v1.3.0: sparse HP base fallback, exact public score_locus,
     no mosaic indels, and CigarIndex flanking-indel parity at env_beg."""
     import pysam
 
@@ -444,7 +444,7 @@ def test_regression_v121_pe_tail_sv_calibration(tmp_path):
             a.query_qualities = pysam.qualitystring_to_array("I" * 150)
             recs.append(a)
     # Inject 7 discordant long-insert tail pairs around pos=10000 with NO depth drop (DR ~ 1.0)
-    # (reproduces the v1.2.0 false-positive PE-only DEL; v1.2.1 rejects it cleanly)
+    # (reproduces the v1.2.0 false-positive PE-only DEL; v1.2.1+ rejects it cleanly)
     for i in range(7):
         p1 = 9800 + i * 5
         p2 = 10450 + i * 5

@@ -4,7 +4,7 @@
 
 **Unified, zero-tuning SNP, indel, mosaic, and structural variant calling across Illumina, PacBio HiFi, and Oxford Nanopore reads — with zero platform flags.**
 
-CHIASM (`chiasm` v1.2.1) replaces fragmented multi-tool pipelines (`bcftools`, `FreeBayes`, `Sniffles2`, `cuteSV`) with a single native C++20/OpenMP streaming engine (`htslib`-backed, BAM and CRAM) that infers sequencing error physics directly from the input alignments and jointly emits read-phased SNPs, indels (1–49 bp), subclonal mosaics, and structural variants (`DEL`, `INS`, `INV`, `DUP` $\ge 50$ bp) in VCF v4.3.
+CHIASM (`chiasm` v1.3.0) replaces fragmented multi-tool pipelines (`bcftools`, `FreeBayes`, `Sniffles2`, `cuteSV`) with a single native C++20/OpenMP streaming engine (`htslib`-backed, BAM and CRAM) that infers sequencing error physics directly from the input alignments and jointly emits read-phased SNPs, indels (1–49 bp), subclonal mosaics, and structural variants (`DEL`, `INS`, `INV`, `DUP` $\ge 50$ bp) in VCF v4.3.
 
 ---
 
@@ -115,9 +115,49 @@ chiasm.call_variants("sample.bam", "GRCh38.fa", "calls.vcf", threads=16)
 
 ---
 
+
+### Native C++20 Lift-Over & 36-State Mendelian Trio Joint Calling (v1.3.0)
+
+`CHIASM v1.3.0` adds two native C++20/OpenMP primitives directly into the package with **bit-exact parity across all 21 single-sample benchmarks and small-reference runs** (on sparse un-regioned BAMs where `< 4` default grid windows contain reads, Pass-0 now places up to 4 non-overlapping calibration windows across observed primary reads):
+
+- **Native Minimizer-Chaining Lift-Over (`chiasm.align_to_bam`, `chiasm.align_batch_to_bam`):** Aligns raw FASTQ/FASTA/uBAM reads or phased diploid assembly contigs (`is_assembly=True`, which switches chaining parameters for long contigs vs reads) directly to coordinate-sorted, `.bai`-indexed BAMs using a shared reference minimizer index.
+- **Unified Assembly + Read 36-State Mendelian Joint Caller (`chiasm.call_trio_joint`):** Reconciles phased haplotype assemblies and proband/parental read alignments through an exact 36-state Mendelian inheritance model (proband phased genotype × maternal × paternal genotypes), outputting phased multi-sample bgzipped + `.tbi`-indexed VCF v4.3 calls with `INHERITANCE` (`PATERNAL`, `MATERNAL`, `BOTH`, `DE_NOVO`, `MENDELIAN_VIOLATION`, `UNTRANSMITTED`) and strictly disjoint assembly vs read-backed `PS` phase-block IDs in proband-only mode.
+
+```python
+import chiasm
+
+# Lift haplotype assemblies and trio reads sharing one reference index
+chiasm.align_batch_to_bam(
+    "GRCh38.fa",
+    [
+        ("hap1.fa", "h1.bam", "PROBAND", 1, True),
+        ("hap2.fa", "h2.bam", "PROBAND", 2, True),
+        ("proband.fq.gz", "proband.bam", "PROBAND", 0, False),
+        ("maternal.fq.gz", "maternal.bam", "MATERNAL", 0, False),
+        ("paternal.fq.gz", "paternal.bam", "PATERNAL", 0, False),
+    ],
+    threads=16,
+)
+
+# Joint assembly + read 36-state Mendelian calling -> bgzipped + tabix VCF v4.3
+summary = chiasm.call_trio_joint(
+    ref_path="GRCh38.fa",
+    hap1_bam="h1.bam",
+    hap2_bam="h2.bam",
+    proband_bam="proband.bam",
+    maternal_bam="maternal.bam",
+    paternal_bam="paternal.bam",
+    out_vcf="trio.vcf.gz",
+    assembly_is_trio_binned=True,
+    threads=16,
+)
+```
+
+---
+
 ## Principal Fixed Structural Constants
 
-CHIASM exposes **zero dataset-specific tuning knobs or platform presets**; all sequencing error rates, dispersion parameters, base-quality curves, read/insert geometries, and empirical-Bayes priors are estimated directly from the input alignments. The table below summarizes the **principal** fixed structural constants in `src/chiasm_core/` (additional internal numerical bounds, candidate pre-filter floors, and algorithmic window caps live in the headers under `src/chiasm_core/`):
+CHIASM exposes **zero dataset-specific tuning knobs or sequencing-platform presets** (`is_assembly=True` in `align_to_bam` distinguishes assembled contigs from raw reads); all sequencing error rates, dispersion parameters, base-quality curves, read/insert geometries, and empirical-Bayes priors are estimated directly from the input alignments. The table below summarizes the **principal** fixed structural constants in `src/chiasm_core/` (additional internal numerical bounds, candidate pre-filter floors, and algorithmic window caps live in the headers under `src/chiasm_core/`):
 
 | Component | Principal Constant(s) | Role |
 |---|---|---|
@@ -126,6 +166,8 @@ CHIASM exposes **zero dataset-specific tuning knobs or platform presets**; all s
 | Pass-0 calibration (`channel.hpp`) | `MAX_BQ = 61`, `N_HPB = 8` run-length buckets, $\kappa \in [8, 5000]$, adaptive $\pi_{\text{null}} \in [0.80, 0.9999]$ | Discretization & numerical stability bounds |
 | Local realignment (`rle_align.hpp`, `caller.hpp`) | `flank = 16` bp, core margin `6` bp, Pair-HMM band `[8, 64]`, MAP argmax | Local alignment window geometry & DP truncation |
 | Cavity BP & SV calling (`cavity_phase.hpp`, `sv_flow.hpp`) | 3 BP sweeps, `|cav_logit| >= 1.5`, SV floor `50` bp, `sup >= 3`, `log_bf_tot >= 6.5`, PE-only tail $e_{\text{pe}} = 0.015$, $\kappa_{\text{pe}} = 35$ | Graph convergence, minimum SV size & PE-only tail null |
+| Trio joint calling (`trio_joint.hpp`) | De novo rate $1.2\times 10^{-8}$, parental prior $\{0.64, 0.32, 0.04\}$, assembly error floor $10^{-3}$, assembly-only `QUAL >= 13` / $\ge 2$ alt reads, SV merge `250` bp / `70%` | Mendelian prior, assembly-read reconciliation & SV deduplication |
+| Native minimizer lift-over (`native_align.hpp`) | Minimizer `k = 19`, `w = 10`, match/mismatch/gap alignment scores, `is_assembly` contig-chaining mode | Seed density, base-level alignment & contig chaining |
 
 ---
 

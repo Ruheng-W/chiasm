@@ -427,7 +427,8 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                 if (pr >= 0) wins.push_back({cname, t, s, s + wlen});
             }
         }
-        if (wins.empty()) {
+        if (wins.size() < 4) {
+            // Sparse/regional/targeted BAM: scan actual primary mapped reads to place calibration windows where data lives!
             for (int t = 0; t < hdr->n_targets && wins.size() < 8; ++t) {
                 std::string cname = hdr->target_name[t];
                 if (!faidx_has_seq(fai.get(), cname.c_str())) continue;
@@ -436,12 +437,36 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                 if (clen <= 0) continue;
                 HtsItrPtr it(sam_itr_queryi(idx.get(), t, 0, clen));
                 Bam1Ptr pb(bam_init1());
-                int pr = it ? sam_itr_next(fp.get(), it.get(), pb.get()) : -1;
+                std::vector<int64_t> primary_pos;
+                primary_pos.reserve(2000);
+                int pr = 0;
+                while (it && (pr = sam_itr_next(fp.get(), it.get(), pb.get())) >= 0) {
+                    if (pb->core.flag & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FDUP | BAM_FQCFAIL)) continue;
+                    if (pb->core.qual < 20) continue;
+                    primary_pos.push_back(pb->core.pos);
+                    if (primary_pos.size() >= 2000) break;
+                }
                 if (pr < -1) throw std::runtime_error("Corrupt or truncated alignment stream during calibration");
-                if (pr >= 0) {
-                    int64_t s0 = std::clamp<int64_t>(pb->core.pos, 0, clen - 1);
-                    int64_t wlen = std::min<int64_t>(50000, clen - s0);
-                    if (wlen > 0) wins.push_back({cname, t, s0, s0 + wlen});
+                if (!primary_pos.empty()) {
+                    // Place up to 4 non-overlapping 25 kb windows across observed primary-read quantiles (20%, 40%, 60%, 80%)
+                    const double qs[4] = {0.20, 0.40, 0.60, 0.80};
+                    int64_t last_end = -1;
+                    for (double q : qs) {
+                        if (wins.size() >= 8) break;
+                        size_t qi = std::min(primary_pos.size() - 1, (size_t)(q * (double)primary_pos.size()));
+                        int64_t s0 = std::clamp<int64_t>(primary_pos[qi], 0, clen - 1);
+                        if (s0 < last_end) continue;
+                        int64_t wlen = std::min<int64_t>(25000, clen - s0);
+                        bool overlaps_existing = false;
+                        for (const auto& w0 : wins) {
+                            if (w0.tid == t && s0 < w0.end && s0 + wlen > w0.beg) { overlaps_existing = true; break; }
+                        }
+                        if (overlaps_existing) continue;
+                        if (wlen > 0) {
+                            wins.push_back({cname, t, s0, s0 + wlen});
+                            last_end = s0 + wlen;
+                        }
+                    }
                 }
             }
         }
