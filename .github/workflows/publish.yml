@@ -4,24 +4,22 @@ on:
   release:
     types: [published]
 
-permissions:
-  id-token: write
-  contents: read
-
 jobs:
   build-and-publish:
     runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
     steps:
       - uses: actions/checkout@v4
-      - name: Install system htslib
-        run: sudo apt-get update && sudo apt-get install -y libhts-dev zlib1g-dev
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-      - name: Build and verify distributions
-        run: |
-          python3 -m pip install --upgrade pip build twine
-          python3 -W error -m build
-          twine check --strict dist/*
+          python-version: "3.12"
+      - name: Install build tools
+        run: python -m pip install --upgrade pip build twine
+      - name: Build sdist and wheel
+        run: python -W error -m build
+      - name: Verify distributions
+        run: twine check --strict dist/*
       - name: Publish to PyPI via Trusted Publisher
         uses: pypa/gh-action-pypi-publish@release/v1
