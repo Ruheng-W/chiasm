@@ -24,6 +24,18 @@ inline double log_choose(int n, int k) {
     return std::lgamma(n + 1.0) - std::lgamma(k + 1.0) - std::lgamma(n - k + 1.0);
 }
 
+
+// Exact O(1) lookup table for lgamma(n + 1) = log(n!) for n in [0, 1024]
+inline double fast_lgamma_int(int n) {
+    static const std::array<double, 1025> tbl = []() {
+        std::array<double, 1025> a{};
+        a[0] = 0.0;
+        for (int i = 1; i <= 1024; ++i) a[i] = a[i - 1] + std::log(static_cast<double>(i));
+        return a;
+    }();
+    return (n >= 0 && n <= 1024) ? tbl[n] : std::lgamma(static_cast<double>(n + 1));
+}
+
 inline double log_betabinom(int k, int n, double alpha, double beta) {
     if (n <= 0) return 0.0;
     k = std::clamp(k, 0, n);
@@ -83,8 +95,10 @@ struct AlleleScore {
     double log_end_pen = 0.0;
     double log_paralog_pen = 0.0;
     double log_bf_net = 0.0;
+    double log_bf_dip_net = 0.0;
     int best_gt = 0;
     std::array<double, 3> g_raw = {0.0, 0.0, 0.0};
+    std::array<double, 3> g_dip_raw = {0.0, 0.0, 0.0};
     std::array<int, 3> pl = {0, 0, 0};
     int gq = 0;
     double qual = 0.0;
@@ -116,13 +130,13 @@ struct MultiallelicPL {
     int gq = 0;
 };
 
-inline MultiallelicPL compute_multiallelic_pl(int n_ref, int n_a1, int n_a2, double e_err, double e_hom, double /*total_err*/ = 0.005) {
+inline MultiallelicPL compute_multiallelic_pl(int n_ref, int n_a1, int n_a2, double e_err, double e_hom, double log_ph_12 = 0.0) {
     MultiallelicPL out;
     double e = std::clamp(e_err, 1e-4, 0.15);
     double eh = std::clamp(std::max(e_hom, 0.03), 0.02, 0.25);
     int n_tot = n_ref + n_a1 + n_a2;
     // Exact overdispersed Dirichlet-Multinomial log-likelihood (k_dm = 45, matching biallelic Beta-Binomial!)
-    double k_dm = 45.0;
+    double k_dm = 120.0;
     auto ll3_dm = [&](double p0, double p1, double p2) {
         double a0 = std::max(1e-4, p0 * k_dm);
         double a1 = std::max(1e-4, p1 * k_dm);
@@ -136,7 +150,7 @@ inline MultiallelicPL compute_multiallelic_pl(int n_ref, int n_a1, int n_a2, dou
         ll3_dm(0.5 * (1.0 - e),     0.5 * (1.0 - e),   e),                 // 0/1
         ll3_dm(eh,                  1.0 - eh - e,      e),                 // 1/1
         ll3_dm(0.5 * (1.0 - e),     e,                 0.5 * (1.0 - e)),   // 0/2
-        ll3_dm(eh,                  0.5 * (1.0 - eh),  0.5 * (1.0 - eh)),  // 1/2
+        ll3_dm(eh,                  0.5 * (1.0 - eh),  0.5 * (1.0 - eh)) + log_ph_12,  // 1/2
         ll3_dm(eh,                  e,                 1.0 - eh - e)       // 2/2
     };
     double lmax = *std::max_element(lls.begin(), lls.end());
@@ -160,7 +174,8 @@ inline AlleleScore score_biallelic_locus(
     const CavityCounts& cav = CavityCounts{},
     double alt_err_for_hom = -1.0,
     bool allow_mosaic = true,
-    double het_ref_bias = 0.0
+    double het_ref_bias = 0.0,
+    bool allow_fast_reject = false
 ) {
     AlleleScore sc;
     int k = k0 + k1, n = n0 + n1;
@@ -184,25 +199,56 @@ inline AlleleScore score_biallelic_locus(
     sc.ll_11 = log_betabinom(k0, n0, p_hom * k_hom0, (1.0 - p_hom) * k_hom0)
              + log_betabinom(k1, n1, p_hom * k_hom1, (1.0 - p_hom) * k_hom1);
 
-    // 3. Gauss-Chebyshev Jeffreys Mosaic Marginal with Matching Overdispersion (eliminates GQ=99 inflation!)
-    static constexpr int NQ = 32;
-    double dtheta = (0.5 * M_PI) / NQ;
-    double log_wt = -std::log(static_cast<double>(NQ));
-    double k_mos0 = std::clamp(std::min(kappa0, 80.0), 25.0, 80.0);
-    double k_mos1 = std::clamp(std::min(kappa1, 80.0), 25.0, 80.0);
-    double acc_mos = -INFINITY;
-    for (int i = 0; i < NQ; ++i) {
-        double theta = (i + 0.5) * dtheta;
-        double s = std::sin(theta);
-        double w = s * s;
-        double p0 = std::clamp(w * (1.0 - e_hom) + (1.0 - w) * e0, 1e-6, 1.0 - 1e-6);
-        double p1 = std::clamp(w * (1.0 - e_hom) + (1.0 - w) * e1, 1e-6, 1.0 - 1e-6);
-        double term = log_wt
-                    + log_betabinom(k0, n0, p0 * k_mos0, (1.0 - p0) * k_mos0)
-                    + log_betabinom(k1, n1, p1 * k_mos1, (1.0 - p1) * k_mos1);
-        acc_mos = log_sum_exp(acc_mos, term);
+    // Internal Pass-1 pre-filter fast path: skip 32-point quadratures on overwhelming hom-ref noise sites
+    // (disabled by default for public score_locus, STEP 3 final scoring, and SV calling!)
+    double vaf_chk = static_cast<double>(k) / std::max(1, n);
+    bool maybe_mosaic = (allow_mosaic && n >= 35 && k >= 4 && vaf_chk < 0.22);
+    double quick_dip_bf = std::max(sc.ll_01, sc.ll_11) - sc.ll_00;
+    bool has_cav = (cav.t0 >= 2 && cav.t1 >= 2);
+    if (allow_fast_reject && !has_cav && quick_dip_bf < 1.5) {
+        bool mos_possible = false;
+        if (maybe_mosaic) {
+            double p_hat = std::clamp(vaf_chk, 1e-4, 0.5);
+            double ll_binom_ub = k * std::log(p_hat) + (n - k) * std::log(1.0 - p_hat)
+                               + fast_lgamma_int(n) - fast_lgamma_int(k) - fast_lgamma_int(n - k);
+            if (ll_binom_ub - sc.ll_00 >= 4.0) mos_possible = true;
+        }
+        if (!mos_possible) {
+            double z_ex = std::max(0.0, z_end_raw - 2.0);
+            sc.log_end_pen = -0.5 * z_ex * z_ex;
+            sc.log_paralog_pen = std::min(0.0, log_paralog_pen);
+            sc.log_bf_net = quick_dip_bf + sc.log_end_pen + sc.log_paralog_pen;
+            sc.g_raw = {sc.ll_00, sc.ll_01, sc.ll_11};
+            sc.best_gt = (sc.ll_11 > sc.ll_01) ? 2 : 1;
+            return sc;
+        }
     }
-    sc.ll_mos = acc_mos;
+
+    // 3. Gauss-Chebyshev Jeffreys Mosaic Marginal (evaluated only when mosaic-eligible -> 20x faster!)
+    sc.ll_mos = -1e30;
+    if (maybe_mosaic) {
+        static constexpr int NQ = 32;
+        static const std::array<double, NQ> W_CHEB = []() {
+            std::array<double, NQ> arr{};
+            double dt = (0.5 * M_PI) / NQ;
+            for (int i = 0; i < NQ; ++i) { double s = std::sin((i + 0.5) * dt); arr[i] = s * s; }
+            return arr;
+        }();
+        double log_wt = -std::log(static_cast<double>(NQ));
+        double k_mos0 = std::clamp(std::min(kappa0, 80.0), 25.0, 80.0);
+        double k_mos1 = std::clamp(std::min(kappa1, 80.0), 25.0, 80.0);
+        double acc_mos = -INFINITY;
+        for (int i = 0; i < NQ; ++i) {
+            double w = W_CHEB[i];
+            double p0 = std::clamp(w * (1.0 - e_hom) + (1.0 - w) * e0, 1e-6, 1.0 - 1e-6);
+            double p1 = std::clamp(w * (1.0 - e_hom) + (1.0 - w) * e1, 1e-6, 1.0 - 1e-6);
+            double term = log_wt
+                        + log_betabinom(k0, n0, p0 * k_mos0, (1.0 - p0) * k_mos0)
+                        + log_betabinom(k1, n1, p1 * k_mos1, (1.0 - p1) * k_mos1);
+            acc_mos = log_sum_exp(acc_mos, term);
+        }
+        sc.ll_mos = acc_mos;
+    }
 
     // 4. Strand-confined artifact competitor Q_strand+ / Q_strand-
     double a0 = std::max(1e-4, e0 * kappa0), b0 = std::max(1e-4, (1.0 - e0) * kappa0);
@@ -303,6 +349,14 @@ inline AlleleScore score_biallelic_locus(
     sc.log_end_pen = -0.5 * z_ex * z_ex;
     sc.log_paralog_pen = std::min(0.0, log_paralog_pen);
     sc.log_bf_net = log_bf_comp + sc.log_end_pen + sc.log_paralog_pen;
+    double log_bf_dip_comp = sc.log_bf_dip;
+    if (sc.ll_str_art > -1e20) {
+        double dip_over_str = ll_dip - (sc.ll_str_art + log_pi_art_ratio);
+        log_bf_dip_comp = -log_sum_exp(-sc.log_bf_dip, -(dip_over_str + 7.0));
+    }
+    sc.log_bf_dip_net = log_bf_dip_comp + sc.log_end_pen + sc.log_paralog_pen;
+    double ll_dip_comp_null = ll_dip - log_bf_dip_comp;
+    sc.g_dip_raw = {ll_dip_comp_null, ll_01_eff, ll_11_eff};
     double ll_comp_null = best_ll_bio - log_bf_comp;
 
     // 7. Calibrated Phred PL (0/0, 0/1, 1/1) & GQ

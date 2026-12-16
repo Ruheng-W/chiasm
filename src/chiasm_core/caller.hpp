@@ -61,6 +61,8 @@ struct VcfRecord {
     std::string pl_str = "0,0,0";
     int64_t ps_id = -1;
     double log_bf_net = 0.0;
+    double log_bf_dip_net = 0.0;
+    std::array<double, 3> g_dip_raw = {0.0, 0.0, 0.0};
     double depth_ratio = 1.0;
     bool is_mosaic = false;
     bool is_sv = false;
@@ -70,6 +72,8 @@ struct VcfRecord {
 struct SitePileup {
     uint16_t cnt_s0[4] = {0, 0, 0, 0};
     uint16_t cnt_s1[4] = {0, 0, 0, 0};
+    float wcnt_s0[4] = {0, 0, 0, 0};
+    float wcnt_s1[4] = {0, 0, 0, 0};
     uint16_t tot_dp = 0;
     float sum_e_s0[4] = {0, 0, 0, 0};
     float sum_e_s1[4] = {0, 0, 0, 0};
@@ -304,12 +308,18 @@ inline ChunkResult process_chunk(
                         if (strand == 0) { if (sp.span_s0 < 65000) sp.span_s0++; }
                         else             { if (sp.span_s1 < 65000) sp.span_s1++; }
                     }
-                    double e_site = cm.sub_alt_err(strand, bq);
+                    double e_bq_raw = cm.sub_alt_err(strand, bq);
+                    double e_mq = std::pow(10.0, -0.1 * static_cast<double>(mapq));
+                    double e_site = std::clamp(e_bq_raw + (1.0 - e_bq_raw) * (e_mq / 3.0), 1e-5, 0.25);
+                    double e_tot_base = std::clamp(3.0 * e_bq_raw, 0.0, 0.75);
+                    float w_obs = static_cast<float>(std::max(0.0, 1.0 - (4.0 / 3.0) * e_tot_base) * (1.0 - e_mq));
                     if (strand == 0) {
                         if (sp.cnt_s0[qb] < 65000) sp.cnt_s0[qb]++;
+                        sp.wcnt_s0[qb] += w_obs;
                         sp.sum_e_s0[qb] += static_cast<float>(e_site);
                     } else {
                         if (sp.cnt_s1[qb] < 65000) sp.cnt_s1[qb]++;
+                        sp.wcnt_s1[qb] += w_obs;
                         sp.sum_e_s1[qb] += static_cast<float>(e_site);
                     }
                     if (rb >= 0) {
@@ -442,6 +452,8 @@ inline ChunkResult process_chunk(
         bool is_strong_het = false;
         bool realign_suppressed = false;
         bool realigned = false;
+        int n_ref_realigned = -1;
+        int hp_base = -1;
         std::vector<std::pair<uint32_t, uint8_t>> alt_reads;
         std::vector<uint32_t> alt2_reads;
     };
@@ -472,11 +484,18 @@ inline ChunkResult process_chunk(
         if (c1 < 3 && dp >= 25) continue;
         if (static_cast<double>(c1) / dp < std::max(0.025, 2.0 * min_e) && c1 < 4) continue;
 
-        int k0 = sp.cnt_s0[b1], k1 = sp.cnt_s1[b1];
-        double e0 = (k0 > 0) ? std::clamp(static_cast<double>(sp.sum_e_s0[b1]) / k0, 1e-5, 0.25)
-                             : (cm.e_sub_mean[0] / 3.0);
-        double e1 = (k1 > 0) ? std::clamp(static_cast<double>(sp.sum_e_s1[b1]) / k1, 1e-5, 0.25)
-                             : (cm.e_sub_mean[1] / 3.0);
+        int k0_raw = sp.cnt_s0[b1], k1_raw = sp.cnt_s1[b1];
+        double e0 = (k0_raw > 0) ? std::clamp(static_cast<double>(sp.sum_e_s0[b1]) / k0_raw, 1e-5, 0.25)
+                                 : (cm.e_sub_mean[0] / 3.0);
+        double e1 = (k1_raw > 0) ? std::clamp(static_cast<double>(sp.sum_e_s1[b1]) / k1_raw, 1e-5, 0.25)
+                                 : (cm.e_sub_mean[1] / 3.0);
+        int k0 = static_cast<int>(std::llround(sp.wcnt_s0[b1]));
+        int k1 = static_cast<int>(std::llround(sp.wcnt_s1[b1]));
+        int w_n0 = static_cast<int>(std::llround(sp.wcnt_s0[0] + sp.wcnt_s0[1] + sp.wcnt_s0[2] + sp.wcnt_s0[3]));
+        int w_n1 = static_cast<int>(std::llround(sp.wcnt_s1[0] + sp.wcnt_s1[1] + sp.wcnt_s1[2] + sp.wcnt_s1[3]));
+        n0 = std::max(k0, w_n0);
+        n1 = std::max(k1, w_n1);
+        if (k0 + k1 < 2 || n0 + n1 < 2) continue;
         e0 = std::max(e0, 0.35 * cm.e_sub_mean[0] / 3.0);
         e1 = std::max(e1, 0.35 * cm.e_sub_mean[1] / 3.0);
 
@@ -490,7 +509,7 @@ inline ChunkResult process_chunk(
         AlleleScore sc = score_biallelic_locus(
             k0, n0, k1, n1,
             e0, cm.kappa_sub[0], e1, cm.kappa_sub[1],
-            cm.log_pi_art_ratio, 0.0, mq_pen, CavityCounts{}, cm.e_hom_sub_emp, mos_mq_ok
+            cm.log_pi_art_ratio, 0.0, mq_pen, CavityCounts{}, cm.e_hom_sub_emp, mos_mq_ok, 0.0, true
         );
         if (sc.log_bf_net < 4.0) continue;
 
@@ -559,20 +578,20 @@ inline ChunkResult process_chunk(
         }
     }
 
-    // 1B. Candidate Small Indels (1..49 bp)
-    struct IndelGroup {
+    auto hp_lens = compute_hp_lengths(ref);
+    // 1B. Candidate Small Indels (1..49 bp) — flat sorted-vector aggregation (zero nested hash tables!)
+    struct NormIndel {
         int64_t pos0;
         int32_t len;
-        std::string ref_s, alt_s;
-        int s0 = 0, s1 = 0;
-        int s0_insp = 0, s1_insp = 0;
-        double mq_sum = 0.0;
-        std::vector<std::string> seqs;
-        std::vector<std::pair<uint32_t, uint8_t>> reads;
-        std::vector<uint8_t> reads_insp;
-        std::unordered_map<uint32_t, uint8_t> seen_rids;
+        uint32_t read_id;
+        uint8_t strand;
+        uint8_t mapq;
+        uint8_t in_span;
+        std::string ref_s;
+        std::string alt_s;
     };
-    std::map<int64_t, std::map<int32_t, IndelGroup>> indels_by_pos;
+    std::vector<NormIndel> norm_indels;
+    norm_indels.reserve(small_indels.size());
     for (const auto& io : small_indels) {
         if (io.pos0 < win_beg || io.pos0 >= win_end - 2) continue;
         int64_t p0 = io.pos0;
@@ -595,158 +614,177 @@ inline ChunkResult process_chunk(
         left_normalize_allele(ref, win_beg, p0, ra, aa);
         int32_t nlen = static_cast<int32_t>(aa.size()) - static_cast<int32_t>(ra.size());
         if (nlen == 0 || std::abs(nlen) >= 50) continue;
-
-        auto& g = indels_by_pos[p0][nlen];
-        if (g.seen_rids.count(io.read_id)) continue;
-        g.seen_rids[io.read_id] = 1;
-        if (g.reads.empty()) { g.pos0 = p0; g.len = nlen; g.ref_s = ra; g.alt_s = aa; }
-        if (io.strand == 0) { g.s0++; if (io.in_span) g.s0_insp++; }
-        else                { g.s1++; if (io.in_span) g.s1_insp++; }
-        g.mq_sum += io.mapq;
-        if (nlen > 0) g.seqs.push_back(aa.substr(1));
-        g.reads.push_back({io.read_id, io.strand});
-        g.reads_insp.push_back(io.in_span ? 1 : 0);
+        norm_indels.push_back({p0, nlen, io.read_id, io.strand, io.mapq, static_cast<uint8_t>(io.in_span ? 1 : 0), std::move(ra), std::move(aa)});
     }
+    std::sort(norm_indels.begin(), norm_indels.end(), [](const NormIndel& a, const NormIndel& b) {
+        if (a.pos0 != b.pos0) return a.pos0 < b.pos0;
+        if (a.len != b.len) return a.len < b.len;
+        return a.read_id < b.read_id;
+    });
 
-    for (auto& pos_kv : indels_by_pos) {
-        int64_t p0 = pos_kv.first;
-        auto& len_map = pos_kv.second;
+    struct IndelGroup {
+        int64_t pos0;
+        int32_t len;
+        std::string ref_s, alt_s;
+        int s0 = 0, s1 = 0;
+        int s0_insp = 0, s1_insp = 0;
+        double mq_sum = 0.0;
+        std::vector<std::string> seqs;
+        std::vector<std::pair<uint32_t, uint8_t>> reads;
+    };
+
+    size_t ni_i = 0;
+    while (ni_i < norm_indels.size()) {
+        int64_t p0 = norm_indels[ni_i].pos0;
+        size_t ni_j = ni_i;
+        while (ni_j < norm_indels.size() && norm_indels[ni_j].pos0 == p0) ++ni_j;
+
         size_t wi = static_cast<size_t>(p0 - win_beg);
-        if (wi >= W) continue;
-        const auto& sp = pile[wi];
-        int n0_base = sp.cnt_s0[0] + sp.cnt_s0[1] + sp.cnt_s0[2] + sp.cnt_s0[3];
-        int n1_base = sp.cnt_s1[0] + sp.cnt_s1[1] + sp.cnt_s1[2] + sp.cnt_s1[3];
+        if (wi >= W || (ni_j - ni_i) < 2) { ni_i = ni_j; continue; }
 
-        int tot_ind_insp0 = 0, tot_ind_insp1 = 0;
-        for (const auto& lk : len_map) {
-            tot_ind_insp0 += lk.second.s0_insp;
-            tot_ind_insp1 += lk.second.s1_insp;
+        int n0_span = pile[wi].span_s0;
+        int n1_span = pile[wi].span_s1;
+        int dp_span = n0_span + n1_span;
+        int dp_full = std::max<int>(dp_span, total_dp[wi]);
+        if (dp_full < 3) { ni_i = ni_j; continue; }
+
+        int hpl = std::max<int>(hp_lens[wi], local_tandem_repeat_len(ref, wi));
+        int hp_b = (wi + 1 < W) ? base2idx(ref[wi + 1]) : -1;
+
+        std::vector<IndelGroup> groups;
+        size_t gi_s = ni_i;
+        while (gi_s < ni_j) {
+            int32_t cur_len = norm_indels[gi_s].len;
+            size_t gi_e = gi_s;
+            while (gi_e < ni_j && norm_indels[gi_e].len == cur_len) ++gi_e;
+
+            IndelGroup g;
+            g.pos0 = p0; g.len = cur_len;
+            g.ref_s = norm_indels[gi_s].ref_s;
+            g.alt_s = norm_indels[gi_s].alt_s;
+            uint32_t prev_rid = UINT32_MAX;
+            for (size_t k = gi_s; k < gi_e; ++k) {
+                const auto& x = norm_indels[k];
+                if (x.read_id == prev_rid) continue;
+                prev_rid = x.read_id;
+                if (x.strand == 0) { g.s0++; if (x.in_span) g.s0_insp++; }
+                else               { g.s1++; if (x.in_span) g.s1_insp++; }
+                g.mq_sum += x.mapq;
+                if (cur_len > 0) g.seqs.push_back(x.alt_s.substr(1));
+                g.reads.push_back({x.read_id, x.strand});
+            }
+            if (g.s0 + g.s1 >= 2) groups.push_back(std::move(g));
+            gi_s = gi_e;
         }
-        int span_s0 = std::max<int>(tot_ind_insp0, (sp.span_s0 > 0) ? sp.span_s0 : n0_base);
-        int span_s1 = std::max<int>(tot_ind_insp1, (sp.span_s1 > 0) ? sp.span_s1 : n1_base);
-        int true_ref_s0 = std::max(0, span_s0 - tot_ind_insp0);
-        int true_ref_s1 = std::max(0, span_s1 - tot_ind_insp1);
+        ni_i = ni_j;
 
-        std::vector<int32_t> lens;
-        for (const auto& lk : len_map) lens.push_back(lk.first);
-        std::sort(lens.begin(), lens.end(), [&](int32_t a, int32_t b) {
-            int sa = len_map[a].s0 + len_map[a].s1;
-            int sb = len_map[b].s0 + len_map[b].s1;
-            return (sa != sb) ? (sa > sb) : (a < b);
+        if (groups.empty()) continue;
+        std::sort(groups.begin(), groups.end(), [](const IndelGroup& a, const IndelGroup& b) {
+            int sa = a.s0 + a.s1, sb = b.s0 + b.s1;
+            if (sa != sb) return sa > sb;
+            return a.len < b.len;
         });
 
-        int hpl = local_tandem_repeat_len(ref, wi);
-
-        auto is_pure_hp_allele = [&](const IndelGroup& g) -> bool {
-            if (wi + 1 >= W) return false;
-            char hb_char = std::toupper(static_cast<unsigned char>(ref[wi + 1]));
-            const std::string& body = (g.len < 0) ? g.ref_s : g.alt_s;
-            if (body.size() < 2) return false;
-            for (size_t i = 1; i < body.size(); ++i) {
-                if (std::toupper(static_cast<unsigned char>(body[i])) != hb_char) return false;
-            }
-            return true;
+        auto is_pure_hp_allele = [&](const IndelGroup& grp) -> bool {
+            std::string body = (grp.len < 0) ? grp.ref_s.substr(1) : grp.alt_s.substr(1);
+            if (body.empty()) return false;
+            char b0 = body[0];
+            for (char c : body) if (c != b0) return false;
+            return (wi + 1 < W && std::toupper(static_cast<unsigned char>(ref[wi + 1])) == b0);
         };
 
-        std::vector<IndelGroup*> active_g;
-        for (int32_t l : lens) {
-            auto& g = len_map[l];
-            int sup = g.s0 + g.s1;
-            if (sup < 2) continue;
-            if (g.len > 0 && g.seqs.size() >= 2) {
-                std::string cons = consensus_insertion_seq(g.seqs);
-                if (!cons.empty()) g.alt_s = std::string(1, g.ref_s[0]) + cons;
-            }
-            active_g.push_back(&g);
-            if (active_g.size() == 2) break;
-        }
-        if (active_g.empty()) continue;
+        auto* g1 = &groups[0];
+        auto* g2_opt = (groups.size() >= 2 && (groups[1].s0 + groups[1].s1) >= 2) ? &groups[1] : nullptr;
 
-        auto push_indel_cand = [&](IndelGroup* g, IndelGroup* g2_opt) {
-            int sup = g->s0 + g->s1;
-            int g0_use = (g->s0_insp + g->s1_insp >= 3) ? g->s0_insp : g->s0;
-            int g1_use = (g->s0_insp + g->s1_insp >= 3) ? g->s1_insp : g->s1;
-            int n0 = g0_use + true_ref_s0;
-            int n1 = g1_use + true_ref_s1;
-            int dp_full = std::max(n0 + n1, n0_base + n1_base);
-            if (dp_full < 3) return;
-            if (sup < 3 && dp_full >= 15) return;
-
+        auto score_indel_group = [&](const IndelGroup* g, int other_s0, int other_s1) -> std::tuple<AlleleScore, int, int, int, int, double, double, double, double, bool, int> {
             bool pure_hp = is_pure_hp_allele(*g);
-            double e0 = cm.indel_err(0, hpl, g->len, pure_hp);
-            double e1 = cm.indel_err(1, hpl, g->len, pure_hp);
-            double k0 = cm.indel_kappa(0, hpl, g->len);
-            double k1 = cm.indel_kappa(1, hpl, g->len);
-            double mq_pen = (g->mq_sum / sup < 12.0) ? -10.0 : 0.0;
-
-            double geom_trunc = std::clamp(std::abs(g->len) / std::max(100.0, cm.mean_rlen), 0.0, 0.15);
-            double e_hom_ind = std::clamp(0.04 + 0.9 * (e0 + e1) + geom_trunc, 0.04, 0.30);
-            double het_bias = std::clamp(0.015 + 0.4 * geom_trunc, 0.015, 0.06);
-
-            AlleleScore sc = score_biallelic_locus(
-                g0_use, n0, g1_use, n1,
-                e0, k0, e1, k1,
-                cm.log_pi_art_ratio, 0.0, mq_pen, CavityCounts{}, e_hom_ind, false, het_bias
-            );
-            bool keep_for_cav = (use_cavity && sup >= 5 && sup * 5 >= dp_full);
-            if (sc.log_bf_net < 2.5 && !keep_for_cav) return;
-
-            CandLocus cl;
-            cl.pos0 = g->pos0;
-            cl.is_indel = true;
-            cl.indel_len = g->len;
-            cl.is_pure_hp = pure_hp;
-            cl.hp_repeat_len = hpl;
-            cl.ref_b = -1; cl.alt1_b = -1; cl.alt2_b = -1;
-            // Keep minimal left-normalized biallelic alleles untouched!
-            cl.ref_s = g->ref_s;
-            cl.alt1_s = g->alt_s;
-            cl.k0 = g0_use; cl.n0 = n0; cl.k1 = g1_use; cl.n1 = n1;
-            cl.dp = dp_full;
-            cl.e0 = e0; cl.e1 = e1; cl.kappa0 = k0; cl.kappa1 = k1;
-            cl.log_paralog_pen = mq_pen;
-            cl.allow_mosaic = false;
-            cl.pass1_sc = sc;
-            cl.is_strong_het = (!sc.is_mosaic && sc.best_gt == 1 && sc.log_bf_net >= 14.0 &&
-                                sup >= 4 && sup * 4 >= dp_full && (dp_full - sup) * 4 >= dp_full && hpl <= 5);
-            cl.alt_reads = g->reads;
-
-            // Construct separate padded multiallelic representation (never mutates cl.ref_s/cl.alt1_s!)
-            if (g2_opt != nullptr) {
-                int sup2 = g2_opt->s0 + g2_opt->s1;
-                if (sup2 >= 3 && sup2 * 6 >= dp_full) {
-                    cl.ma_ref_s = g->ref_s;
-                    cl.ma_alt1_s = g->alt_s;
-                    cl.ma_alt2_s = g2_opt->alt_s;
-                    if (g2_opt->ref_s.size() > cl.ma_ref_s.size()) {
-                        std::string extra = g2_opt->ref_s.substr(cl.ma_ref_s.size());
-                        cl.ma_ref_s = g2_opt->ref_s;
-                        cl.ma_alt1_s += extra;
-                    } else if (cl.ma_ref_s.size() > g2_opt->ref_s.size()) {
-                        std::string extra = cl.ma_ref_s.substr(g2_opt->ref_s.size());
-                        cl.ma_alt2_s += extra;
-                    }
-                    cl.k2_0 = g2_opt->s0;
-                    cl.k2_1 = g2_opt->s1;
-                    cl.alt2_len = g2_opt->len;
-                    cl.alt2_pure_hp = is_pure_hp_allele(*g2_opt);
-                    for (const auto& pr : g2_opt->reads) cl.alt2_reads.push_back(pr.first);
-                }
+            int eff_hb = pure_hp ? hp_b : -1;
+            double e0 = cm.indel_err(0, hpl, g->len, pure_hp, eff_hb);
+            double e1 = cm.indel_err(1, hpl, g->len, pure_hp, eff_hb);
+            double k0_cap = cm.indel_kappa(0, hpl, g->len, eff_hb);
+            double k1_cap = cm.indel_kappa(1, hpl, g->len, eff_hb);
+            int k0 = g->s0, k1 = g->s1;
+            int n0_non_ind = std::max(0, n0_span - g->s0_insp - other_s0);
+            int n1_non_ind = std::max(0, n1_span - g->s1_insp - other_s1);
+            int n0_eff = k0 + n0_non_ind;
+            int n1_eff = k1 + n1_non_ind;
+            if (n0_eff + n1_eff < 3) {
+                n0_eff = std::max(k0, dp_full / 2);
+                n1_eff = std::max(k1, dp_full - n0_eff);
             }
-            cands.push_back(std::move(cl));
+            double geom_trunc = std::clamp(std::abs(g->len) / std::max(100.0, cm.mean_rlen), 0.0, 0.15);
+            double p_slip_hp = pure_hp ? cm.hp_slip_rate(hpl) : 0.0;
+            double e_hom_ind = std::clamp(0.03 + 0.85 * (e0 + e1) + 0.65 * p_slip_hp + geom_trunc, 0.03, 0.35);
+            double het_bias = std::clamp(0.015 + 0.4 * geom_trunc, 0.015, 0.06);
+            auto sc = score_biallelic_locus(k0, n0_eff, k1, n1_eff, e0, k0_cap, e1, k1_cap,
+                                            cm.log_pi_art_ratio, 0.0, 0.0, CavityCounts{}, e_hom_ind, false, het_bias, true);
+            return {sc, k0, n0_eff, k1, n1_eff, e0, k0_cap, e1, k1_cap, pure_hp, eff_hb};
         };
 
-        if (active_g.size() == 2) {
-            int s2 = active_g[1]->s0 + active_g[1]->s1;
-            int dp_tot = std::max(active_g[0]->s0 + active_g[0]->s1 + s2, n0_base + n1_base);
-            if (s2 >= 3 && s2 * 6 >= dp_tot) push_indel_cand(active_g[0], active_g[1]);
-            else                             push_indel_cand(active_g[0], nullptr);
-        } else {
-            push_indel_cand(active_g[0], nullptr);
+        auto [sc1, k0, n0_eff, k1, n1_eff, e0, k0_cap, e1, k1_cap, pure_hp1, eff_hb1] =
+            score_indel_group(g1, g2_opt ? g2_opt->s0_insp : 0, g2_opt ? g2_opt->s1_insp : 0);
+
+        int sup = k0 + k1;
+        bool keep_for_cav = (use_cavity && sup >= 5 && sup * 5 >= dp_full);
+        if (sc1.log_bf_net < 2.5 && !keep_for_cav) continue;
+
+        double mq_alt = g1->mq_sum / std::max(1, sup);
+        double mq_pen = -0.4 * std::max(0.0, 25.0 - mq_alt);
+
+        if (g1->len > 0 && !g1->seqs.empty()) {
+            std::string cons = consensus_insertion_seq(g1->seqs);
+            if (!cons.empty()) g1->alt_s = g1->ref_s.substr(0, 1) + cons;
         }
+        if (g2_opt && g2_opt->len > 0 && !g2_opt->seqs.empty()) {
+            std::string cons2 = consensus_insertion_seq(g2_opt->seqs);
+            if (!cons2.empty()) g2_opt->alt_s = g2_opt->ref_s.substr(0, 1) + cons2;
+        }
+
+        CandLocus cl;
+        cl.pos0 = p0;
+        cl.is_indel = true;
+        cl.allow_mosaic = false;
+        cl.is_pure_hp = pure_hp1;
+        cl.hp_repeat_len = hpl;
+        cl.hp_base = eff_hb1;
+        cl.indel_len = g1->len;
+        cl.ref_s = g1->ref_s;
+        cl.alt1_s = g1->alt_s;
+        cl.k0 = k0; cl.n0 = n0_eff; cl.k1 = k1; cl.n1 = n1_eff;
+        cl.dp = std::max(dp_full, n0_eff + n1_eff + (g2_opt ? (g2_opt->s0 + g2_opt->s1) : 0));
+        cl.e0 = e0; cl.kappa0 = k0_cap; cl.e1 = e1; cl.kappa1 = k1_cap;
+        cl.mq_alt = mq_alt;
+        cl.log_paralog_pen = mq_pen;
+        cl.pass1_sc = sc1;
+        cl.is_strong_het = (sc1.best_gt == 1 && sc1.log_bf_net >= 12.0 && mq_alt >= 25.0 &&
+                            std::min(k0 + k1, (n0_eff + n1_eff) - (k0 + k1)) >= 3);
+        cl.alt_reads = g1->reads;
+
+        if (g2_opt) {
+            cl.alt2_len = g2_opt->len;
+            cl.alt2_pure_hp = is_pure_hp_allele(*g2_opt);
+            std::string ma_ref = cl.ref_s;
+            std::string ma_a1 = cl.alt1_s;
+            std::string ma_a2 = g2_opt->alt_s;
+            if (g2_opt->ref_s.size() > ma_ref.size()) {
+                std::string pad_s = g2_opt->ref_s.substr(ma_ref.size());
+                ma_ref += pad_s;
+                ma_a1 += pad_s;
+            } else if (ma_ref.size() > g2_opt->ref_s.size()) {
+                ma_a2 += ma_ref.substr(g2_opt->ref_s.size());
+            }
+            if (ma_a2 != ma_a1 && ma_a2 != ma_ref) {
+                cl.ma_ref_s = ma_ref;
+                cl.ma_alt1_s = ma_a1;
+                cl.ma_alt2_s = ma_a2;
+                cl.k2_0 = g2_opt->s0;
+                cl.k2_1 = g2_opt->s1;
+                for (const auto& pr2 : g2_opt->reads) cl.alt2_reads.push_back(pr2.first);
+            }
+        }
+        cands.push_back(std::move(cl));
     }
 
-    // -------------------------------------------------------------------------
     // STEP 1C: Unified Single-Sweep Streaming Banded RLE-Forward Pair-HMM Local Haplotype Realignment
     // Runs uniformly across all read lengths and error regimes (zero platform/length/error switches,
     // zero stream-order read caps -> bit-exact permutation invariance at any depth).
@@ -875,11 +913,37 @@ inline ChunkResult process_chunk(
                     int64_t adj = static_cast<int64_t>(rp_snp) + (static_cast<int64_t>(ind.alt1_s.size()) - static_cast<int64_t>(ind.ref_s.size()));
                     if (adj >= 0 && adj < static_cast<int64_t>(h_both.size())) h_both[adj] = sc_snp.alt1_s[0];
                 }
+                std::vector<size_t> local_inds;
+                for (size_t ii : strong_indels) {
+                    if (cands[ii].pos0 >= env_beg + 4 &&
+                        cands[ii].pos0 + static_cast<int64_t>(cands[ii].ref_s.size()) <= env_end - 4) {
+                        local_inds.push_back(ii);
+                    }
+                }
+                std::string h_multi = h_ind_only;
+                if (local_inds.size() >= 2) {
+                    std::sort(local_inds.begin(), local_inds.end(), [&](size_t a, size_t b) {
+                        return cands[a].pos0 > cands[b].pos0;
+                    });
+                    std::string tmp_h = h_ref;
+                    int64_t last_beg = env_end + 1;
+                    for (size_t ii : local_inds) {
+                        int64_t ip = cands[ii].pos0;
+                        int64_t ie = ip + static_cast<int64_t>(cands[ii].ref_s.size());
+                        if (ie <= last_beg) {
+                            size_t rp_i = static_cast<size_t>(ip - env_beg);
+                            tmp_h = tmp_h.substr(0, rp_i) + cands[ii].alt1_s + tmp_h.substr(rp_i + cands[ii].ref_s.size());
+                            last_beg = ip;
+                        }
+                    }
+                    h_multi = std::move(tmp_h);
+                }
                 RealignWin rw;
                 rw.cand_idx = ci; rw.is_snp_check = true;
                 rw.core_beg = c_lo; rw.core_end = c_hi; rw.env_beg = env_beg; rw.env_end = env_end;
                 rw.rle_ref = rle_encode(h_ref); rw.rle_alt1 = rle_encode(h_ind_only);
                 rw.rle_alt2 = rle_encode(h_snp_only); rw.rle_both = rle_encode(h_both);
+                if (h_multi != h_ind_only) { rw.rle_nbr_hi = rle_encode(h_multi); rw.has_nbr_hi = true; }
                 rwins.push_back(std::move(rw));
             }
         }
@@ -897,6 +961,7 @@ inline ChunkResult process_chunk(
 
             HtsItrPtr it_re(sam_itr_queryi(idx.get(), tid, core_beg, core_end));
             Bam1Ptr rb_ptr(bam_init1());
+            CigarIndex cidx;
             std::string rslice;
             size_t active_lo = 0;
             int rret = 0;
@@ -914,20 +979,18 @@ inline ChunkResult process_chunk(
                 int64_t r_end = bam_endpos(rb_ptr.get()) + rsc;
                 while (active_lo < rwins.size() && max_core_end[active_lo] + 16 < r_beg) ++active_lo;
                 if (active_lo >= rwins.size()) break;
+                if (rwins[active_lo].core_beg > r_end + 16) continue;
                 int st = (flg & BAM_FREVERSE) ? 1 : 0;
+                cidx.build(rb_ptr.get());
 
                 for (size_t wi_r = active_lo; wi_r < rwins.size(); ++wi_r) {
                     auto& rw = rwins[wi_r];
                     if (rw.core_beg > r_end + 16) break;
-                    if (!extract_read_window_seq(rb_ptr.get(), rw.env_beg, rw.env_end, rw.core_beg, rw.core_end, rslice)) continue;
-                    auto r_rle = rle_encode(rslice);
+                    if (r_beg > rw.core_beg - 6 || r_end < rw.core_end + 6) continue;
                     if (!rw.is_snp_check) {
-                        // Count EVERY physically spanning read in denominator (eliminates truncated-repeat fake REF counts!)
                         if (st == 0) rw.span_s0++; else rw.span_s1++;
                         const auto& cl_ref = cands[rw.cand_idx];
-                        // Per-read alignment ambiguity check: unclipped clean single-event reads keep their full-read
-                        // CIGAR alignment; soft-clipped, mismatched, or multi-gap reads are realigned via RLE-Forward Pair-HMM!
-                        int32_t clean_len = read_clean_window_indel(rb_ptr.get(), ref, win_beg, rw.env_beg, rw.env_end, rw.core_beg, rw.core_end);
+                        int32_t clean_len = read_clean_window_indel_indexed(rb_ptr.get(), cidx, ref, win_beg, rw.env_beg, rw.env_end, rw.core_beg, rw.core_end);
                         if (clean_len != INT32_MIN) {
                             if (clean_len == cl_ref.indel_len) {
                                 if (st == 0) rw.a1_s0++; else rw.a1_s1++;
@@ -937,6 +1000,8 @@ inline ChunkResult process_chunk(
                                 if (st == 0) rw.r_s0++; else rw.r_s1++;
                             }
                         } else {
+                            if (!extract_read_window_seq_indexed(rb_ptr.get(), cidx, rw.env_beg, rw.env_end, rw.core_beg, rw.core_end, rslice)) continue;
+                            auto r_rle = rle_encode(rslice);
                             double ll_r  = rle_forward_loglik(r_rle, rw.rle_ref,  cm, st, 10);
                             double ll_a1 = rle_forward_loglik(r_rle, rw.rle_alt1, cm, st, 10);
                             double ll_a2 = rw.has_alt2 ? rle_forward_loglik(r_rle, rw.rle_alt2, cm, st, 10) : -1e30;
@@ -944,17 +1009,20 @@ inline ChunkResult process_chunk(
                             if (rw.has_nbr_lo) ll_nbr = std::max(ll_nbr, rle_forward_loglik(r_rle, rw.rle_nbr_lo, cm, st, 10));
                             if (rw.has_nbr_hi) ll_nbr = std::max(ll_nbr, rle_forward_loglik(r_rle, rw.rle_nbr_hi, cm, st, 10));
                             double best_ll = std::max({ll_r, ll_a1, ll_a2, ll_nbr});
-                            if (rw.has_alt2 && ll_a2 == best_ll && ll_a2 > std::max({ll_r, ll_a1, ll_nbr}) + 0.5) {
+                            if (rw.has_alt2 && ll_a2 == best_ll && ll_a2 > std::max({ll_r, ll_a1, ll_nbr}) + 1e-6) {
                                 if (st == 0) rw.a2_s0++; else rw.a2_s1++;
-                            } else if (ll_a1 == best_ll && ll_a1 > std::max({ll_r, ll_a2, ll_nbr}) + 0.5) {
+                            } else if (ll_a1 == best_ll && ll_a1 > std::max({ll_r, ll_a2, ll_nbr}) + 1e-6) {
                                 if (st == 0) rw.a1_s0++; else rw.a1_s1++;
-                            } else if (ll_r == best_ll && ll_r > std::max(ll_a1, ll_a2) + 0.5) {
+                            } else if (ll_r == best_ll && ll_r > std::max(ll_a1, ll_a2) + 1e-6) {
                                 if (st == 0) rw.r_s0++; else rw.r_s1++;
                             }
                         }
                     } else {
+                        if (!extract_read_window_seq_indexed(rb_ptr.get(), cidx, rw.env_beg, rw.env_end, rw.core_beg, rw.core_end, rslice)) continue;
+                        auto r_rle = rle_encode(rslice);
                         double lr = rle_forward_loglik(r_rle, rw.rle_ref,  cm, st, 8);
                         double li = rle_forward_loglik(r_rle, rw.rle_alt1, cm, st, 8);
+                        if (rw.has_nbr_hi) li = std::max(li, rle_forward_loglik(r_rle, rw.rle_nbr_hi, cm, st, 8));
                         double ls = rle_forward_loglik(r_rle, rw.rle_alt2, cm, st, 8);
                         double lb = rle_forward_loglik(r_rle, rw.rle_both, cm, st, 8);
                         double best_no_snp = std::max(lr, li);
@@ -978,11 +1046,12 @@ inline ChunkResult process_chunk(
                         cl.n0 = std::max(rw.a1_s0, rw.span_s0 - (rw.has_alt2 ? rw.a2_s0 : 0));
                         cl.n1 = std::max(rw.a1_s1, rw.span_s1 - (rw.has_alt2 ? rw.a2_s1 : 0));
                         cl.dp = tot_span;
+                        cl.n_ref_realigned = rw.r_s0 + rw.r_s1;
                         if (rw.has_alt2) { cl.k2_0 = rw.a2_s0; cl.k2_1 = rw.a2_s1; }
                         cl.realigned = true;
                     }
                 } else {
-                    if (rw.n_explain_ind >= 4 && rw.n_need_snp <= 2) {
+                    if (rw.n_explain_ind >= 4 && rw.n_need_snp <= 2 && rw.n_need_snp * 4 < rw.n_explain_ind) {
                         cl.realign_suppressed = true;
                     }
                 }
@@ -1068,8 +1137,9 @@ inline ChunkResult process_chunk(
 
         double e0_use = cl.e0, e1_use = cl.e1, k0_use = cl.kappa0, k1_use = cl.kappa1;
         double geom_trunc = std::clamp(std::abs(cl.indel_len) / std::max(100.0, cm.mean_rlen), 0.0, 0.15);
+        double p_slip_hp = (cl.is_indel && cl.is_pure_hp) ? cm.hp_slip_rate(cl.hp_repeat_len) : 0.0;
         double e_hom = cl.is_indel
-            ? std::clamp(0.03 + 0.85 * (e0_use + e1_use) + (cl.realigned ? 0.0 : geom_trunc), 0.03, 0.30)
+            ? std::clamp(0.03 + 0.85 * (e0_use + e1_use) + 0.65 * p_slip_hp + (cl.realigned ? 0.0 : geom_trunc), 0.03, 0.35)
             : cm.e_hom_sub_emp;
         double het_bias = cl.is_indel
             ? (cl.realigned ? 0.01 : std::clamp(0.015 + 0.4 * geom_trunc, 0.015, 0.06))
@@ -1089,14 +1159,16 @@ inline ChunkResult process_chunk(
         if (!cl.ma_alt2_s.empty() && (cl.k2_0 + cl.k2_1) >= 2) {
             int k1_tot = cl.k0 + cl.k1;
             int k2_tot = cl.k2_0 + cl.k2_1;
-            int ref_tot = std::max(0, (cl.n0 + cl.n1) - k1_tot);
+            int ref_tot = (cl.is_indel && cl.n_ref_realigned >= 0)
+                ? cl.n_ref_realigned
+                : std::max(0, (cl.n0 + cl.n1) - k1_tot);
             if (!cl.is_indel) ref_tot = std::max(0, cl.dp - k1_tot - k2_tot);
             int n_tri = ref_tot + k1_tot + k2_tot;
 
-            double e2_0 = cl.is_indel ? cm.indel_err(0, cl.hp_repeat_len, cl.alt2_len, cl.alt2_pure_hp) : cl.e0;
-            double e2_1 = cl.is_indel ? cm.indel_err(1, cl.hp_repeat_len, cl.alt2_len, cl.alt2_pure_hp) : cl.e1;
-            double k2_kap0 = cl.is_indel ? cm.indel_kappa(0, cl.hp_repeat_len, cl.alt2_len) : cl.kappa0;
-            double k2_kap1 = cl.is_indel ? cm.indel_kappa(1, cl.hp_repeat_len, cl.alt2_len) : cl.kappa1;
+            double e2_0 = cl.is_indel ? cm.indel_err(0, cl.hp_repeat_len, cl.alt2_len, cl.alt2_pure_hp, cl.alt2_pure_hp ? cl.hp_base : -1) : cl.e0;
+            double e2_1 = cl.is_indel ? cm.indel_err(1, cl.hp_repeat_len, cl.alt2_len, cl.alt2_pure_hp, cl.alt2_pure_hp ? cl.hp_base : -1) : cl.e1;
+            double k2_kap0 = cl.is_indel ? cm.indel_kappa(0, cl.hp_repeat_len, cl.alt2_len, cl.alt2_pure_hp ? cl.hp_base : -1) : cl.kappa0;
+            double k2_kap1 = cl.is_indel ? cm.indel_kappa(1, cl.hp_repeat_len, cl.alt2_len, cl.alt2_pure_hp ? cl.hp_base : -1) : cl.kappa1;
 
             bool hp_slip_neighbor = (cl.is_indel && cl.is_pure_hp && cl.alt2_pure_hp &&
                                      std::abs(cl.indel_len - cl.alt2_len) == 1 &&
@@ -1140,7 +1212,8 @@ inline ChunkResult process_chunk(
             if (not_hp_shadow && n_tri >= 6 && sc.log_bf_net >= 7.0 && sc2.log_bf_net >= 6.0 &&
                 ll_tri_12 > std::max(ll_tri_01, ll_tri_11) + ma_margin &&
                 k1_tot >= 3 && k2_tot >= 3 && (k1_tot + k2_tot) > ref_tot) {
-                auto cand_pl = compute_multiallelic_pl(ref_tot, k1_tot, k2_tot, e_1to2, e_ref_12, cm.total_err_rate);
+                double log_ph_12 = opp_haps ? (std::max(a1_h0 + a2_h1, a1_h1 + a2_h0) * std::log(2.0)) : 0.0;
+                auto cand_pl = compute_multiallelic_pl(ref_tot, k1_tot, k2_tot, e_1to2, e_ref_12, log_ph_12);
                 if (cand_pl.pl[4] == 0) {
                     is_ma = true;
                     sc.log_bf_net = std::max(sc.log_bf_net, sc2.log_bf_net);
@@ -1168,6 +1241,8 @@ inline ChunkResult process_chunk(
         rec.af = static_cast<double>(rec.ad_alt1) / std::max(1, cl.dp);
         rec.af2 = is_ma ? (static_cast<double>(rec.ad_alt2) / std::max(1, cl.dp)) : 0.0;
         rec.g_raw = sc.g_raw;
+        rec.log_bf_dip_net = sc.log_bf_dip_net;
+        rec.g_dip_raw = sc.g_dip_raw;
         rec.gq = is_ma ? ma_pl.gq : sc.gq;
         rec.log_bf_net = sc.log_bf_net;
         rec.is_mosaic = sc.is_mosaic;
@@ -1439,7 +1514,7 @@ inline int run_chiasm_call(const CallConfig& cfg) {
         int nbrs = 0;
         for (size_t j = i; j > 0 && mos_all[j - 1].tid == mos_all[i].tid && (mos_all[i].pos0 - mos_all[j - 1].pos0) <= 500; --j) ++nbrs;
         for (size_t j = i + 1; j < mos_all.size() && mos_all[j].tid == mos_all[i].tid && (mos_all[j].pos0 - mos_all[i].pos0) <= 500; ++j) ++nbrs;
-        if (nbrs < 2) mos_clean.push_back(std::move(mos_all[i]));
+        if (nbrs < 2) mos_clean.push_back(mos_all[i]);
     }
 
     auto extract_lbfs = [](const std::vector<VcfRecord>& v) {
@@ -1447,40 +1522,92 @@ inline int run_chiasm_call(const CallConfig& cfg) {
         for (const auto& r : v) out.push_back(r.log_bf_net);
         return out;
     };
-    auto germ_gate = CalibrationGate::fit(extract_lbfs(germ_all), total_cov_bases, 1e-3, 1e-7);
-    auto mos_gate  = CalibrationGate::fit(extract_lbfs(mos_clean), total_cov_bases, 1e-3, 1e-7);
+    std::vector<VcfRecord> snp_all, indel_all;
+    snp_all.reserve(germ_all.size());
+    indel_all.reserve(germ_all.size() / 4);
+    for (auto& r : germ_all) {
+        if (r.vclass == "INDEL") indel_all.push_back(std::move(r));
+        else                     snp_all.push_back(std::move(r));
+    }
+
+    auto snp_gate   = CalibrationGate::fit(extract_lbfs(snp_all),   total_cov_bases, 1e-3, 1e-7);
+    auto indel_gate = CalibrationGate::fit(extract_lbfs(indel_all), total_cov_bases, 1e-3, 1e-7);
+    auto mos_gate   = CalibrationGate::fit(extract_lbfs(mos_clean), total_cov_bases, 1e-3, 1e-7);
     int64_t n_sv_comp = std::max<int64_t>(500, total_cov_bases / 200);
-    auto sv_gate   = CalibrationGate::fit(extract_lbfs(sv_all),   n_sv_comp, 1e-3, 1e-6);
+    auto sv_gate    = CalibrationGate::fit(extract_lbfs(sv_all),    n_sv_comp, 1e-3, 1e-6);
 
     if (cfg.verbose) {
         std::cerr << "[CHIASM] Global E-Gates (cov=" << total_cov_bases << " bp):\n"
-                  << "  Germline: open=" << germ_gate.gate_open << " E_bar=" << germ_gate.e_bar
-                  << " pi1=" << germ_gate.pi_1 << " log_odds=" << germ_gate.log_prior_odds << "\n"
-                  << "  Mosaic:   open=" << mos_gate.gate_open  << " E_bar=" << mos_gate.e_bar
-                  << " pi1=" << mos_gate.pi_1  << " log_odds=" << mos_gate.log_prior_odds << "\n"
-                  << "  SV:       open=" << sv_gate.gate_open   << " E_bar=" << sv_gate.e_bar
-                  << " pi1=" << sv_gate.pi_1   << " log_odds=" << sv_gate.log_prior_odds << "\n";
+                  << "  SNP:      open=" << snp_gate.gate_open   << " E_bar=" << snp_gate.e_bar
+                  << " pi1=" << snp_gate.pi_1   << " log_odds=" << snp_gate.log_prior_odds << "\n"
+                  << "  Indel:    open=" << indel_gate.gate_open << " E_bar=" << indel_gate.e_bar
+                  << " pi1=" << indel_gate.pi_1 << " log_odds=" << indel_gate.log_prior_odds << "\n"
+                  << "  Mosaic:   open=" << mos_gate.gate_open   << " E_bar=" << mos_gate.e_bar
+                  << " pi1=" << mos_gate.pi_1   << " log_odds=" << mos_gate.log_prior_odds << "\n"
+                  << "  SV:       open=" << sv_gate.gate_open    << " E_bar=" << sv_gate.e_bar
+                  << " pi1=" << sv_gate.pi_1    << " log_odds=" << sv_gate.log_prior_odds << "\n";
     }
 
     // Strict genome-scale FWER floor for mosaic calling (prevents residual paralog leakage on real WGS)
     double mos_fwer_bar = std::max(16.0, std::log(static_cast<double>(total_cov_bases)) + 5.0);
 
     std::vector<VcfRecord> final_calls;
-    for (auto& r : germ_all) {
-        r.qual = germ_gate.phred_qual(r.log_bf_net);
-        if (germ_gate.gate_open && r.qual >= 13.0) {
-            // Keep PL strictly normalized likelihoods (PL[GT] == 0 always!) and bound posterior GQ <= floor(QUAL)
+    for (auto& r : snp_all) {
+        r.qual = snp_gate.phred_qual(r.log_bf_net);
+        if (snp_gate.gate_open && r.qual >= 13.0) {
             r.gq = std::min(r.gq, std::clamp(static_cast<int>(std::floor(r.qual)), 0, 99));
             r.filter = "PASS";
             final_calls.push_back(std::move(r));
         }
     }
-    for (auto& r : mos_clean) {
-        r.qual = mos_gate.phred_qual(r.log_bf_net);
-        if (mos_gate.gate_open && r.qual >= 25.0 && r.log_bf_net >= mos_fwer_bar) {
+    for (auto& r : indel_all) {
+        r.qual = indel_gate.phred_qual(r.log_bf_net);
+        if (indel_gate.gate_open && r.qual >= 13.0) {
             r.gq = std::min(r.gq, std::clamp(static_cast<int>(std::floor(r.qual)), 0, 99));
             r.filter = "PASS";
             final_calls.push_back(std::move(r));
+        }
+    }
+    // Symmetric gate-independent rule for sub-22% SNP candidates:
+    // Emit as MOSAIC if spatially dispersed AND passing mos_gate; otherwise evaluate uniformly
+    // under the diploid germline snp_gate (zero dependence on whether mos_gate opened globally!).
+    std::vector<uint8_t> mos_spatially_clean(mos_all.size(), 0);
+    for (size_t i = 0; i < mos_all.size(); ++i) {
+        int nbrs = 0;
+        for (size_t j = i; j > 0 && mos_all[j - 1].tid == mos_all[i].tid && (mos_all[i].pos0 - mos_all[j - 1].pos0) <= 500; --j) ++nbrs;
+        for (size_t j = i + 1; j < mos_all.size() && mos_all[j].tid == mos_all[i].tid && (mos_all[j].pos0 - mos_all[i].pos0) <= 500; ++j) ++nbrs;
+        if (nbrs < 2) mos_spatially_clean[i] = 1;
+    }
+    for (size_t i = 0; i < mos_all.size(); ++i) {
+        auto& r = mos_all[i];
+        double mq = mos_gate.phred_qual(r.log_bf_net);
+        if (mos_spatially_clean[i] && mos_gate.gate_open && mq >= 25.0 && r.log_bf_net >= mos_fwer_bar) {
+            r.qual = mq;
+            r.gq = std::min(r.gq, std::clamp(static_cast<int>(std::floor(r.qual)), 0, 99));
+            r.filter = "PASS";
+            final_calls.push_back(std::move(r));
+        } else if (snp_gate.gate_open) {
+            double dip_q = snp_gate.phred_qual(r.log_bf_dip_net);
+            if (dip_q >= 13.0) {
+                r.is_mosaic = false;
+                r.vclass = "SNP";
+                r.log_bf_net = r.log_bf_dip_net;
+                r.qual = dip_q;
+                double d0 = r.g_dip_raw[0], d1 = r.g_dip_raw[1], d2 = r.g_dip_raw[2];
+                double dmax = std::max({d0, d1, d2});
+                auto to_pl = [&](double g) {
+                    return std::clamp(static_cast<int>(std::llround(-10.0 * (g - dmax) / std::log(10.0))), 0, 999);
+                };
+                std::array<int, 3> dpl = {to_pl(d0), to_pl(d1), to_pl(d2)};
+                if (dpl[1] == 0 || dpl[2] == 0) {
+                    r.gt = (dpl[2] == 0) ? "1/1" : ((r.ps_id > 0) ? r.gt : "0/1");
+                    r.pl_str = std::to_string(dpl[0]) + "," + std::to_string(dpl[1]) + "," + std::to_string(dpl[2]);
+                    auto spl = dpl; std::sort(spl.begin(), spl.end());
+                    r.gq = std::min(std::clamp(spl[1], 0, 99), std::clamp(static_cast<int>(std::floor(r.qual)), 0, 99));
+                    r.filter = "PASS";
+                    final_calls.push_back(std::move(r));
+                }
+            }
         }
     }
     for (auto& r : sv_all) {
@@ -1502,7 +1629,7 @@ inline int run_chiasm_call(const CallConfig& cfg) {
     std::ofstream ofs(cfg.out_vcf);
     if (!ofs) throw std::runtime_error("Cannot open output VCF: " + cfg.out_vcf);
     ofs << "##fileformat=VCFv4.3\n";
-    ofs << "##source=CHIASM-v1.1.0\n";
+    ofs << "##source=CHIASM-v1.2.0\n";
     for (const auto& c : contigs) {
         ofs << "##contig=<ID=" << c.first << ",length=" << c.second << ">\n";
     }

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <numeric>
+#include <cstring>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -73,9 +74,11 @@ inline double rle_forward_loglik(const std::vector<RleRun>& rd,
     }
 
     const double NEG_INF = -1e30;
+    band = std::min(band, 64);
     int W = 2 * band + 1;
-    std::vector<double> M_prev(W, NEG_INF), I_prev(W, NEG_INF), D_prev(W, NEG_INF);
-    std::vector<double> M_cur(W, NEG_INF),  I_cur(W, NEG_INF),  D_cur(W, NEG_INF);
+    double M_prev[130], I_prev[130], D_prev[130];
+    double M_cur[130],  I_cur[130],  D_cur[130];
+    for (int x = 0; x < W; ++x) { M_prev[x] = I_prev[x] = D_prev[x] = NEG_INF; }
 
     auto col_idx = [&](int i, int j) -> int {
         int d = j - i + band;
@@ -91,9 +94,7 @@ inline double rle_forward_loglik(const std::vector<RleRun>& rd,
     }
 
     for (int i = 1; i <= n; ++i) {
-        std::fill(M_cur.begin(), M_cur.end(), NEG_INF);
-        std::fill(I_cur.begin(), I_cur.end(), NEG_INF);
-        std::fill(D_cur.begin(), D_cur.end(), NEG_INF);
+        for (int x = 0; x < W; ++x) { M_cur[x] = I_cur[x] = D_cur[x] = NEG_INF; }
 
         int j_lo = std::max(0, i - band);
         int j_hi = std::min(m, i + band);
@@ -137,9 +138,9 @@ inline double rle_forward_loglik(const std::vector<RleRun>& rd,
                 D_cur[idx] = log_sum_exp(M_cur[idx_left] + lp_md, D_cur[idx_left] + lp_ext);
             }
         }
-        M_prev.swap(M_cur);
-        I_prev.swap(I_cur);
-        D_prev.swap(D_cur);
+        std::memcpy(M_prev, M_cur, W * sizeof(double));
+        std::memcpy(I_prev, I_cur, W * sizeof(double));
+        std::memcpy(D_prev, D_cur, W * sizeof(double));
     }
 
     int end_idx = col_idx(n, m);
@@ -456,8 +457,8 @@ inline int32_t read_clean_window_indel(const bam1_t* b, const std::string& ref, 
         int op = bam_cigar_op(cig[k]);
         int ol = bam_cigar_oplen(cig[k]);
         if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF) {
-            int64_t sb = std::max(rpos, env_beg);
-            int64_t se = std::min(rpos + ol, env_end);
+            int64_t sb = std::max(rpos, core_beg - 4);
+            int64_t se = std::min(rpos + ol, core_end + 4);
             for (int64_t rp = sb; rp < se; ++rp) {
                 int qp = qpos + static_cast<int>(rp - rpos);
                 if (qp >= 0 && qp < qlen && rp >= win_beg && rp < ref_end_lim) {
@@ -471,6 +472,161 @@ inline int32_t read_clean_window_indel(const bam1_t* b, const std::string& ref, 
             if (rpos >= env_beg && rpos <= env_end) {
                 if (rpos >= core_beg - 2 && rpos <= core_end + 2) { net_indel += ol; ++n_indels; }
                 else return INT32_MIN; // nearby flanking indel -> realign!
+            }
+            qpos += ol;
+        } else if (op == BAM_CDEL) {
+            if (rpos + ol >= env_beg && rpos <= env_end) {
+                if (rpos >= core_beg - 2 && rpos <= core_end + 2) { net_indel -= ol; ++n_indels; }
+                else return INT32_MIN;
+            }
+            rpos += ol;
+        } else if (op == BAM_CSOFT_CLIP) {
+            qpos += ol;
+        } else if (op == BAM_CREF_SKIP) {
+            rpos += ol;
+        }
+        if (rpos > env_end) break;
+    }
+    if (n_mm > 1 || n_indels > 1) return INT32_MIN;
+    return net_indel;
+}
+
+
+struct CigarCheckpoint {
+    int64_t rpos;
+    int qpos;
+    int cig_k;
+};
+
+struct CigarIndex {
+    std::vector<CigarCheckpoint> pts;
+    int64_t aln_beg = 0, aln_end = 0;
+    int l_sclip = 0, r_sclip = 0;
+
+    void build(const bam1_t* b) {
+        pts.clear();
+        aln_beg = b->core.pos;
+        aln_end = bam_endpos(b);
+        uint32_t* cig = bam_get_cigar(b);
+        int n_cig = b->core.n_cigar;
+        l_sclip = 0; r_sclip = 0;
+        if (n_cig > 0) {
+            int ci_b = (bam_cigar_op(cig[0]) == BAM_CHARD_CLIP && n_cig > 1) ? 1 : 0;
+            if (bam_cigar_op(cig[ci_b]) == BAM_CSOFT_CLIP) l_sclip = bam_cigar_oplen(cig[ci_b]);
+            int ci_e = (n_cig > 1 && bam_cigar_op(cig[n_cig - 1]) == BAM_CHARD_CLIP) ? (n_cig - 2) : (n_cig - 1);
+            if (ci_e > ci_b && bam_cigar_op(cig[ci_e]) == BAM_CSOFT_CLIP) r_sclip = bam_cigar_oplen(cig[ci_e]);
+        }
+        int64_t rpos = aln_beg;
+        int qpos = 0;
+        pts.reserve(n_cig / 16 + 2);
+        for (int k = 0; k < n_cig; ++k) {
+            if ((k & 15) == 0) pts.push_back({rpos, qpos, k});
+            int op = bam_cigar_op(cig[k]);
+            int ol = bam_cigar_oplen(cig[k]);
+            if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF) { rpos += ol; qpos += ol; }
+            else if (op == BAM_CINS || op == BAM_CSOFT_CLIP) { qpos += ol; }
+            else if (op == BAM_CDEL || op == BAM_CREF_SKIP) { rpos += ol; }
+        }
+    }
+
+    inline CigarCheckpoint lower_seek(int64_t target_rpos) const {
+        if (pts.empty() || target_rpos <= aln_beg) return {aln_beg, 0, 0};
+        auto it = std::lower_bound(pts.begin(), pts.end(), target_rpos,
+                                   [](const CigarCheckpoint& cp, int64_t val) { return cp.rpos < val; });
+        if (it == pts.begin()) return pts[0];
+        return *(it - 1);
+    }
+};
+
+inline bool extract_read_window_seq_indexed(const bam1_t* b, const CigarIndex& cidx,
+                                            int64_t env_beg, int64_t env_end,
+                                            int64_t core_beg, int64_t core_end,
+                                            std::string& out_seq) {
+    int qlen = b->core.l_qseq;
+    if (qlen <= 0 || cidx.aln_beg < 0) return false;
+    int64_t phys_beg = cidx.aln_beg - cidx.l_sclip;
+    int64_t phys_end = cidx.aln_end + cidx.r_sclip;
+    if (phys_beg > core_beg - 6 || phys_end < core_end + 6) return false;
+
+    uint32_t* cig = bam_get_cigar(b);
+    int n_cig = b->core.n_cigar;
+    int q_beg = -1, q_end = -1;
+    if (env_beg <= cidx.aln_beg) {
+        q_beg = std::max(0, cidx.l_sclip - static_cast<int>(cidx.aln_beg - env_beg));
+    }
+    auto cp = cidx.lower_seek(env_beg);
+    int64_t rpos = cp.rpos;
+    int qpos = cp.qpos;
+    for (int k = cp.cig_k; k < n_cig; ++k) {
+        int op = bam_cigar_op(cig[k]);
+        int ol = bam_cigar_oplen(cig[k]);
+        if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF) {
+            if (q_beg < 0 && rpos + ol > env_beg) {
+                q_beg = qpos + static_cast<int>(std::max<int64_t>(0, env_beg - rpos));
+            }
+            if (q_end < 0 && rpos + ol >= env_end) {
+                q_end = qpos + static_cast<int>(std::max<int64_t>(0, env_end - rpos));
+                break;
+            }
+            rpos += ol; qpos += ol;
+        } else if (op == BAM_CINS || op == BAM_CSOFT_CLIP) {
+            qpos += ol;
+        } else if (op == BAM_CDEL || op == BAM_CREF_SKIP) {
+            if (q_beg < 0 && rpos + ol > env_beg) q_beg = qpos;
+            if (q_end < 0 && rpos + ol >= env_end) { q_end = qpos; break; }
+            rpos += ol;
+        }
+    }
+    if (q_beg < 0) return false;
+    if (q_end < 0) {
+        q_end = std::min(qlen, (qlen - cidx.r_sclip) + static_cast<int>(std::max<int64_t>(0, env_end - cidx.aln_end)));
+    }
+    if (q_end <= q_beg + 8 || q_end > qlen || q_end - q_beg > 300) return false;
+
+    uint8_t* seq = bam_get_seq(b);
+    out_seq.clear();
+    out_seq.reserve(q_end - q_beg);
+    for (int qi = q_beg; qi < q_end; ++qi) out_seq.push_back(bam_base2acgtn(bam_seqi(seq, qi)));
+    return true;
+}
+
+inline int32_t read_clean_window_indel_indexed(const bam1_t* b, const CigarIndex& cidx,
+                                               const std::string& ref, int64_t win_beg,
+                                               int64_t env_beg, int64_t env_end,
+                                               int64_t core_beg, int64_t core_end) {
+    int qlen = b->core.l_qseq;
+    if (qlen <= 0 || cidx.aln_beg < 0) return INT32_MIN;
+    if (cidx.aln_beg > env_beg || cidx.aln_end < env_end) return INT32_MIN;
+
+    uint32_t* cig = bam_get_cigar(b);
+    int n_cig = b->core.n_cigar;
+    uint8_t* seq = bam_get_seq(b);
+    auto cp = cidx.lower_seek(env_beg);
+    int64_t rpos = cp.rpos;
+    int qpos = cp.qpos;
+    int32_t net_indel = 0;
+    int n_indels = 0, n_mm = 0;
+    int64_t ref_end_lim = win_beg + static_cast<int64_t>(ref.size());
+
+    for (int k = cp.cig_k; k < n_cig; ++k) {
+        int op = bam_cigar_op(cig[k]);
+        int ol = bam_cigar_oplen(cig[k]);
+        if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF) {
+            int64_t sb = std::max(rpos, core_beg - 4);
+            int64_t se = std::min(rpos + ol, core_end + 4);
+            for (int64_t rp = sb; rp < se; ++rp) {
+                int qp = qpos + static_cast<int>(rp - rpos);
+                if (qp >= 0 && qp < qlen && rp >= win_beg && rp < ref_end_lim) {
+                    int rb = base2idx(ref[rp - win_beg]);
+                    int qb = bam_base2idx(bam_seqi(seq, qp));
+                    if (rb >= 0 && qb >= 0 && qb != rb) ++n_mm;
+                }
+            }
+            rpos += ol; qpos += ol;
+        } else if (op == BAM_CINS) {
+            if (rpos >= env_beg && rpos <= env_end) {
+                if (rpos >= core_beg - 2 && rpos <= core_end + 2) { net_indel += ol; ++n_indels; }
+                else return INT32_MIN;
             }
             qpos += ol;
         } else if (op == BAM_CDEL) {

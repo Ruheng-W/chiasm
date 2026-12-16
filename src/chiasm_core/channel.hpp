@@ -200,6 +200,10 @@ struct ChannelModel {
     std::array<double, 2> kappa_sub = {2000.0, 2000.0};
     std::array<std::array<double, N_HPB>, 2> e_del_hp{};
     std::array<std::array<double, N_HPB>, 2> e_ins_hp{};
+    std::array<std::array<std::array<double, 4>, N_HPB>, 2> e_del_hp_base{};
+    std::array<std::array<std::array<double, 4>, N_HPB>, 2> e_ins_hp_base{};
+    std::array<std::array<std::array<double, 4>, N_HPB>, 2> kappa_del_hp_base{};
+    std::array<std::array<std::array<double, 4>, N_HPB>, 2> kappa_ins_hp_base{};
     std::array<std::array<double, N_HPB>, 2> kappa_del_hp{};
     std::array<std::array<double, N_HPB>, 2> kappa_ins_hp{};
     std::array<std::array<std::array<double, 7>, N_HPB>, 2> p_rl{};
@@ -217,6 +221,7 @@ struct ChannelModel {
             for (int q = 0; q < MAX_BQ; ++q) e_sub_bq[s][q] = std::clamp(std::pow(10.0, -0.1 * q), 1e-4, 0.30);
             for (int hb = 0; hb < N_HPB; ++hb) {
                 e_del_hp[s][hb] = 0.0005; e_ins_hp[s][hb] = 0.0005;
+                for (int b4 = 0; b4 < 4; ++b4) { e_del_hp_base[s][hb][b4] = 0.0005; e_ins_hp_base[s][hb][b4] = 0.0005; kappa_del_hp_base[s][hb][b4] = 1000.0; kappa_ins_hp_base[s][hb][b4] = 1000.0; }
                 kappa_del_hp[s][hb] = 1000.0; kappa_ins_hp[s][hb] = 1000.0;
                 p_rl[s][hb] = {0.0005, 0.0015, 0.008, 0.980, 0.008, 0.0015, 0.0005};
             }
@@ -237,10 +242,18 @@ struct ChannelModel {
         return std::clamp(e_sub_bq[s][q] / 3.0, 1e-5, 0.25);
     }
 
-    inline double indel_err(int strand, int hp_len, int indel_len, bool is_pure_hp = false) const {
+    inline double hp_slip_rate(int hp_len) const {
+        int b = hp_bucket(hp_len);
+        double p0 = 0.5 * (p_rl[0][b][3] + p_rl[1][b][3]);
+        return std::clamp(1.0 - p0, 0.0, 0.40);
+    }
+
+    inline double indel_err(int strand, int hp_len, int indel_len, bool is_pure_hp = false, int hp_base = -1) const {
         int s = strand ? 1 : 0;
         int b = hp_bucket(hp_len);
-        double base_e = (indel_len < 0) ? e_del_hp[s][b] : e_ins_hp[s][b];
+        double base_e = (indel_len < 0)
+            ? ((hp_base >= 0 && hp_base < 4) ? e_del_hp_base[s][b][hp_base] : e_del_hp[s][b])
+            : ((hp_base >= 0 && hp_base < 4) ? e_ins_hp_base[s][b][hp_base] : e_ins_hp[s][b]);
         int abs_l = std::max(1, std::abs(indel_len));
         double decay = indel_len_decay();
         if (is_pure_hp && hp_len >= 3) {
@@ -254,9 +267,12 @@ struct ChannelModel {
         return std::clamp(base_e * std::pow(decay, std::min(8, abs_l - 1)), 1e-5, 0.30);
     }
 
-    inline double indel_kappa(int strand, int hp_len, int indel_len) const {
+    inline double indel_kappa(int strand, int hp_len, int indel_len, int hp_base = -1) const {
         int s = strand ? 1 : 0;
         int b = hp_bucket(hp_len);
+        if (hp_base >= 0 && hp_base < 4) {
+            return (indel_len < 0) ? kappa_del_hp_base[s][b][hp_base] : kappa_ins_hp_base[s][b][hp_base];
+        }
         return (indel_len < 0) ? kappa_del_hp[s][b] : kappa_ins_hp[s][b];
     }
 
@@ -291,18 +307,26 @@ struct ChannelModel {
 inline double estimate_bb_kappa(const std::vector<std::pair<int, int>>& kn, double& out_mu, double default_mu = 0.002) {
     if (kn.size() < 15) { out_mu = default_mu; return 500.0; }
     double mu = std::clamp(default_mu, 1e-4, 0.25);
-    double pi_null = 0.98;
+    double pi_null = 0.95;
     std::vector<double> resp(kn.size(), 1.0);
     for (int it = 0; it < 6; ++it) {
+        // Smoothly vanish the 0.50 het competitor as null error mu approaches 0.25 so high-slippage
+        // hom-ref repeats are never mistaken for 0/1 hets, while low-error polymorphic repeats separate cleanly!
+        double w_het_comp = std::clamp(1.0 - 4.0 * mu, 0.0, 1.0);
         double num = 0.0, den = 0.0, rsum = 0.0;
         for (size_t i = 0; i < kn.size(); ++i) {
             int k = kn[i].first, n = kn[i].second;
             if (n < 6) { resp[i] = 0.0; continue; }
             double p0 = std::clamp(mu, 1e-5, 0.40);
             double ll0 = k * std::log(p0) + (n - k) * std::log(1.0 - p0);
-            double ll_het = k * std::log(0.5) + (n - k) * std::log(0.5);
             double ll_hom = k * std::log(0.92) + (n - k) * std::log(0.08);
-            double ll1 = std::max(ll_het, ll_hom) + std::log(1.0 + std::exp(-std::abs(ll_het - ll_hom))) - std::log(2.0);
+            double ll1 = ll_hom;
+            if (w_het_comp > 1e-3) {
+                double ll_het = k * std::log(0.5) + (n - k) * std::log(0.5);
+                double l_h = std::log(0.5 * w_het_comp) + ll_het;
+                double l_m = std::log(1.0 - 0.5 * w_het_comp) + ll_hom;
+                ll1 = std::max(l_h, l_m) + std::log(1.0 + std::exp(-std::abs(l_h - l_m)));
+            }
             double a0 = std::log(std::clamp(pi_null, 0.5, 0.9999)) + ll0;
             double a1 = std::log(std::clamp(1.0 - pi_null, 1e-4, 0.5)) + ll1;
             double m = std::max(a0, a1);
@@ -313,7 +337,8 @@ inline double estimate_bb_kappa(const std::vector<std::pair<int, int>>& kn, doub
             rsum += r;
         }
         if (den > 0) mu = std::clamp(num / den, 1e-5, 0.40);
-        pi_null = std::clamp(rsum / kn.size(), 0.98, 0.9999);
+        double pi_floor = 0.80 + 0.18 * (1.0 - w_het_comp);
+        pi_null = std::clamp(rsum / kn.size(), pi_floor, 0.9999);
     }
     out_mu = mu;
 
@@ -429,6 +454,7 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
     std::array<std::array<double, ChannelModel::MAX_BQ>, 2> bq_mm{}, bq_tot{};
     std::array<std::vector<std::pair<int,int>>, 2> sub_kn;
     std::array<std::array<std::vector<std::pair<int,int>>, ChannelModel::N_HPB>, 2> del_kn, ins_kn;
+    std::array<std::array<std::array<std::vector<std::pair<int, int>>, 4>, ChannelModel::N_HPB>, 2> del_kn_b, ins_kn_b;
     std::array<std::array<std::array<double, 7>, ChannelModel::N_HPB>, 2> rl_counts{};
     std::array<double, 2> tot_sub_mm = {0, 0}, tot_ins = {0, 0}, tot_del = {0, 0}, tot_bases = {0, 0};
     int64_t n_highdp_bio = 0, n_highdp_str_art = 0;
@@ -585,13 +611,24 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
             if (bulk_site) is_bulk_ref[i] = 1;
 
             if (is_run_start || (i & 3) == 0) {
+                int b_next = is_run_start ? base2idx(ref[i + 1]) : -1;
                 if (d0 >= 6) {
-                    del_kn[0][hb].push_back({std::min(dl0, d0), d0});
-                    ins_kn[0][hb].push_back({std::min(in0, d0), d0});
+                    int dk0 = std::min(dl0, d0), ik0 = std::min(in0, d0);
+                    del_kn[0][hb].push_back({dk0, d0});
+                    ins_kn[0][hb].push_back({ik0, d0});
+                    if (b_next >= 0 && del_kn_b[0][hb][b_next].size() < 4000) {
+                        del_kn_b[0][hb][b_next].push_back({dk0, d0});
+                        ins_kn_b[0][hb][b_next].push_back({ik0, d0});
+                    }
                 }
                 if (d1 >= 6) {
-                    del_kn[1][hb].push_back({std::min(dl1, d1), d1});
-                    ins_kn[1][hb].push_back({std::min(in1, d1), d1});
+                    int dk1 = std::min(dl1, d1), ik1 = std::min(in1, d1);
+                    del_kn[1][hb].push_back({dk1, d1});
+                    ins_kn[1][hb].push_back({ik1, d1});
+                    if (b_next >= 0 && del_kn_b[1][hb][b_next].size() < 4000) {
+                        del_kn_b[1][hb][b_next].push_back({dk1, d1});
+                        ins_kn_b[1][hb][b_next].push_back({ik1, d1});
+                    }
                 }
                 // Consistent p_rl numerator & denominator over all non-fixed-alt run anchors
                 // (never trims high-slippage homopolymers < 0.75, avoiding null-tail bias!)
@@ -746,14 +783,42 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
         double mu_s = cm.e_sub_mean[s];
         cm.kappa_sub[s] = estimate_bb_kappa(sub_kn[s], mu_s, cm.e_sub_mean[s]);
         double prev_d = cm.e_del_mean[s], prev_i = cm.e_ins_mean[s];
+        std::array<double, 4> prev_d_b = {prev_d, prev_d, prev_d, prev_d};
+        std::array<double, 4> prev_i_b = {prev_i, prev_i, prev_i, prev_i};
         for (int hb = 0; hb < ChannelModel::N_HPB; ++hb) {
             double mu_d = prev_d, mu_i = prev_i;
-            cm.kappa_del_hp[s][hb] = estimate_bb_kappa(del_kn[s][hb], mu_d, prev_d);
-            cm.kappa_ins_hp[s][hb] = estimate_bb_kappa(ins_kn[s][hb], mu_i, prev_i);
+            cm.kappa_del_hp[s][hb] = std::clamp(estimate_bb_kappa(del_kn[s][hb], mu_d, prev_d), 8.0, 5000.0);
+            cm.kappa_ins_hp[s][hb] = std::clamp(estimate_bb_kappa(ins_kn[s][hb], mu_i, prev_i), 8.0, 5000.0);
             cm.e_del_hp[s][hb] = std::clamp(std::max(prev_d * 0.85, mu_d), 1e-4, 0.45);
             cm.e_ins_hp[s][hb] = std::clamp(std::max(prev_i * 0.85, mu_i), 1e-4, 0.45);
             prev_d = cm.e_del_hp[s][hb];
             prev_i = cm.e_ins_hp[s][hb];
+
+            for (int b4 = 0; b4 < 4; ++b4) {
+                if (del_kn_b[s][hb][b4].size() >= 15) {
+                    double init_d = std::max(prev_d_b[b4], cm.e_del_hp[s][hb]);
+                    double dm_b = init_d;
+                    double dk_b = estimate_bb_kappa(del_kn_b[s][hb][b4], dm_b, init_d);
+                    cm.e_del_hp_base[s][hb][b4] = std::clamp(std::max(prev_d_b[b4] * 0.85, dm_b), 1e-4, 0.45);
+                    cm.kappa_del_hp_base[s][hb][b4] = std::clamp(dk_b, 8.0, 5000.0);
+                } else {
+                    cm.e_del_hp_base[s][hb][b4] = std::clamp(std::max(prev_d_b[b4] * 0.85, cm.e_del_hp[s][hb]), 1e-4, 0.45);
+                    cm.kappa_del_hp_base[s][hb][b4] = cm.kappa_del_hp[s][hb];
+                }
+                prev_d_b[b4] = cm.e_del_hp_base[s][hb][b4];
+
+                if (ins_kn_b[s][hb][b4].size() >= 15) {
+                    double init_i = std::max(prev_i_b[b4], cm.e_ins_hp[s][hb]);
+                    double im_b = init_i;
+                    double ik_b = estimate_bb_kappa(ins_kn_b[s][hb][b4], im_b, init_i);
+                    cm.e_ins_hp_base[s][hb][b4] = std::clamp(std::max(prev_i_b[b4] * 0.85, im_b), 1e-4, 0.45);
+                    cm.kappa_ins_hp_base[s][hb][b4] = std::clamp(ik_b, 8.0, 5000.0);
+                } else {
+                    cm.e_ins_hp_base[s][hb][b4] = std::clamp(std::max(prev_i_b[b4] * 0.85, cm.e_ins_hp[s][hb]), 1e-4, 0.45);
+                    cm.kappa_ins_hp_base[s][hb][b4] = cm.kappa_ins_hp[s][hb];
+                }
+                prev_i_b[b4] = cm.e_ins_hp_base[s][hb][b4];
+            }
 
             double rsum = 0.0;
             for (int d = 0; d < 7; ++d) rsum += rl_counts[s][hb][d] + 0.5;

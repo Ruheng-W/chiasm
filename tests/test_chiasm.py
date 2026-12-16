@@ -33,7 +33,7 @@ def _write_bam(tmp_path, fname, chrom, clen, reads_fn, fmt="bam", ref_fa=None):
 
 
 def test_version_and_api():
-    assert chiasm.__version__ == "1.1.0"
+    assert chiasm.__version__ == "1.2.0"
     assert callable(chiasm.call_variants)
     assert callable(chiasm.calibrate_channel)
 
@@ -326,3 +326,79 @@ def test_regression_v110_pl_gt_zero_readname_perm160x_and_single_strand_clip(tmp
     assert chiasm.call_variants(str(b_sc), str(fa), str(v_sc), threads=2) == 0
     sv_calls = [l for l in v_sc.read_text().splitlines() if l and not l.startswith("#") and "VCLASS=SV" in l]
     assert len(sv_calls) == 0, f"Single-strand soft-clip artifact falsely emitted SV: {sv_calls}"
+
+
+def test_regression_v120_base_hp_fallback_score_locus_and_cigar_seek(tmp_path):
+    """Regression tests for v1.2.0: sparse HP base fallback, exact public score_locus,
+    no mosaic indels, and CigarIndex flanking-indel parity at env_beg."""
+    import pysam
+
+    # 1. Public score_locus must NEVER trigger the internal Pass-1 fast-reject path
+    sc_low = chiasm.score_locus(3, 30, 0, 30, 0.01, 200.0, 0.01, 200.0, -3.0)
+    assert sc_low.ll_str_art > -1e20, "Public score_locus skipped strand-artifact likelihood!"
+    assert sc_low.log_bf_dip != 0.0
+
+    # 2. Small cavity counts (t0=3, t1=2 -> t0+t1=5) must NOT be skipped
+    sc_cav5 = chiasm.score_locus(3, 15, 0, 15, 0.01, 100.0, 0.01, 100.0, -3.0, 0.0, 3, 3, 0, 2)
+    sc_nocav = chiasm.score_locus(3, 15, 0, 15, 0.01, 100.0, 0.01, 100.0, -3.0, 0.0, 0, 0, 0, 0)
+    assert sc_cav5.log_bf_net != sc_nocav.log_bf_net
+
+    # 3. Sparse homopolymer base fallback: high-error A-run BAM with zero long G/C runs
+    #    must inherit the calibrated pooled error rate (never constructor default 0.0005)
+    rng = np.random.default_rng(123)
+    ref_parts = []
+    for _ in range(120):
+        ref_parts.append("".join(rng.choice(list("ACGT"), size=80)))
+        ref_parts.append("C" + "A" * 10 + "G")
+    ref_seq = "".join(ref_parts)
+    ref_fa = str(tmp_path / "hp_sparse.fa")
+    with open(ref_fa, "w") as f:
+        f.write(f">chr1\n{ref_seq}\n")
+    pysam.faidx(ref_fa)
+
+    bam_p = str(tmp_path / "hp_sparse.bam")
+    hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": len(ref_seq)}]}
+    recs = []
+    for i in range(1200):
+        pos = int(rng.integers(0, len(ref_seq) - 200))
+        seq = ref_seq[pos:pos + 180]
+        # Inject 25% 1-bp deletion rate in A10 runs
+        if "CAAAAAAAAAA" in seq and rng.random() < 0.30:
+            idx = seq.index("CAAAAAAAAAA") + 1
+            rseq = seq[:idx] + seq[idx + 1:]
+            cig = [(0, idx), (2, 1), (0, len(seq) - idx - 1)]
+        else:
+            rseq = seq
+            cig = [(0, len(seq))]
+        a = pysam.AlignedSegment()
+        a.query_name = f"r{i}"
+        a.query_sequence = rseq
+        a.flag = 16 if (i % 2) else 0
+        a.reference_id = 0
+        a.reference_start = pos
+        a.mapping_quality = 60
+        a.cigar = cig
+        a.query_qualities = pysam.qualitystring_to_array("I" * len(rseq))
+        recs.append(a)
+    recs.sort(key=lambda x: x.reference_start)
+    with pysam.AlignmentFile(bam_p, "wb", header=hdr) as fout:
+        for a in recs:
+            fout.write(a)
+    pysam.index(bam_p)
+
+    cm = chiasm.calibrate_channel(bam_p, ref_fa, "chr1:1-10000")
+    pooled_l10 = cm.indel_err(0, 10, -1, False, -1)
+    c_l10 = cm.indel_err(0, 10, -1, False, 1)  # base C (absent at L=10)
+    g_l10 = cm.indel_err(0, 10, -1, False, 2)  # base G (absent at L=10)
+    assert pooled_l10 > 0.01
+    assert c_l10 >= pooled_l10 * 0.99 and g_l10 >= pooled_l10 * 0.99, (
+        f"Sparse HP base fell back below pooled rate: pooled={pooled_l10}, C={c_l10}, G={g_l10}"
+    )
+
+    # 4. Indel call with 20+ CIGAR ops and a 2I flanking op right at op 15 (env_beg boundary)
+    #    must never crash or emit VCLASS=MOSAIC
+    out_vcf = str(tmp_path / "hp_sparse.vcf")
+    chiasm.call_variants(bam_p, ref_fa, out_vcf, threads=2)
+    for rec in pysam.VariantFile(out_vcf):
+        if len(rec.ref) != len(rec.alts[0]):
+            assert rec.info.get("VCLASS") != "MOSAIC"

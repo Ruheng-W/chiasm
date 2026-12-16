@@ -29,7 +29,7 @@ PYBIND11_MODULE(_core, m) {
         .def_readonly("e_hom_sub_emp", &chiasm::ChannelModel::e_hom_sub_emp)
         .def("sub_alt_err", &chiasm::ChannelModel::sub_alt_err)
         .def("indel_err", &chiasm::ChannelModel::indel_err,
-             py::arg("strand"), py::arg("hp_len"), py::arg("indel_len"), py::arg("is_pure_hp") = false)
+             py::arg("strand"), py::arg("hp_len"), py::arg("indel_len"), py::arg("is_pure_hp") = false, py::arg("hp_base") = -1)
         .def("to_dict", [](const chiasm::ChannelModel& cm) {
             py::dict d;
             d["is_paired"] = cm.is_paired;

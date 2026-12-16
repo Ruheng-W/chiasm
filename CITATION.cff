@@ -1,8 +1,8 @@
 cff-version: 1.2.0
 message: "If you use CHIASM in your research, please cite this software."
 title: "CHIASM: Unified Zero-Tuning Variant and Structural Variant Calling"
-version: "1.1.0"
-date-released: "2026-12-15"
+version: "1.2.0"
+date-released: "2026-12-16"
 license: "MIT"
 authors:
   - family-names: "Tarashansky"

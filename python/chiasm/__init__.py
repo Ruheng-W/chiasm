@@ -14,7 +14,7 @@ from ._core import (
 )
 from .cuda_backend import batch_log_sfbb_null, cuda_available
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 __all__ = [
     "__version__",
