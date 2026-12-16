@@ -17,8 +17,8 @@ jobs:
           python-version: "3.12"
       - name: Install build tools
         run: python -m pip install --upgrade pip build twine
-      - name: Build sdist and wheel
-        run: python -W error -m build
+      - name: Build sdist
+        run: python -W error -m build --sdist
       - name: Verify distributions
         run: twine check --strict dist/*
       - name: Publish to PyPI via Trusted Publisher
