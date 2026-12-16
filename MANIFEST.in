@@ -1,6 +1,5 @@
-include LICENSE
-include README.md
-include CITATION.cff
-include src/chiasm_core/*.hpp
-include src/chiasm_core/*.cpp
+include LICENSE README.md CITATION.cff pyproject.toml setup.py
+recursive-include src/chiasm_core *.hpp *.cpp
+recursive-include python/chiasm *.py
+recursive-include scripts *.sh
 recursive-include tests *.py

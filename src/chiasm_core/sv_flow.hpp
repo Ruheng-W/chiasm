@@ -60,6 +60,7 @@ struct SvCall {
     double depth_ratio = 1.0;
     bool is_mosaic = false;
     bool kirchhoff_coupled = false;
+    bool is_pe_only = false;
 };
 
 
@@ -508,8 +509,15 @@ inline std::vector<SvCall> call_structural_variants(
         int n0 = std::max(s0_sup, n_eff / 2);
         int n1 = std::max(s1_sup, n_eff - (n_eff / 2));
 
-        double e_sv = std::clamp(cm.eps_chim * 0.05, 5e-5, 0.015);
-        double kappa_sv = std::clamp(500.0 / (1.0 + 30.0 * cm.total_err_rate), 120.0, 500.0);
+        double e_sv_bp = std::clamp(cm.eps_chim * 0.05, 5e-5, 0.015);
+        double kappa_sv_bp = std::clamp(500.0 / (1.0 + 30.0 * cm.total_err_rate), 120.0, 500.0);
+        // Discordant paired-end insert-tail clusters with zero direct breakpoint evidence (pe_only)
+        // use the physical paired-end tail null rate (e_pe = 0.015, kappa_pe = 35.0); clusters with
+        // direct CIGAR/split-read breakpoints retain (e_sv_bp, kappa_sv_bp), keeping scores monotone
+        // in supporting evidence!
+        bool strictly_pe_only = (n_pe_sig == sup);
+        double e_sv = strictly_pe_only ? std::max(e_sv_bp, 0.015) : e_sv_bp;
+        double kappa_sv = strictly_pe_only ? std::min(kappa_sv_bp, 35.0) : kappa_sv_bp;
 
         // Unified TWO-SIDED Disjoint Flank Depth Coupling (continuous across short base-level & long bin-level scales)
         double depth_lr_het = 0.0, depth_lr_hom = 0.0, depth_ratio = 1.0;
@@ -606,6 +614,7 @@ inline std::vector<SvCall> call_structural_variants(
         vc.log_bf_net = log_bf_tot;
         vc.depth_ratio = depth_ratio;
         vc.kirchhoff_coupled = (std::abs(depth_delta) > 1.0);
+        vc.is_pe_only = strictly_pe_only;
 
         char anchor_b = std::toupper(static_cast<unsigned char>(chrom_ref[pos0 - chunk_beg]));
         if (base2idx(anchor_b) < 0) anchor_b = 'N';
@@ -693,6 +702,14 @@ inline std::vector<SvCall> call_structural_variants(
         for (auto& prev : dedup) {
             int64_t dp_sv = std::abs(prev.pos0 - c.pos0);
             int dl_sv = std::abs(std::abs(prev.svlen) - std::abs(c.svlen));
+            if (prev.type == c.type && prev.type != SvType::INS && (prev.is_pe_only != c.is_pe_only)) {
+                int64_t ov = std::min(prev.end0, c.end0) - std::max(prev.pos0, c.pos0);
+                int64_t min_l = std::max<int64_t>(1, std::min(prev.end0 - prev.pos0, c.end0 - c.pos0));
+                if (ov >= min_l / 2) {
+                    if (c.log_bf_net > prev.log_bf_net) prev = c;
+                    dup = true; break;
+                }
+            }
             int max_l_sv = std::max(std::abs(prev.svlen), std::abs(c.svlen));
             bool close_dup = (dp_sv <= 100 && dl_sv <= std::max(40, static_cast<int>(0.30 * max_l_sv))) ||
                              (dp_sv <= 220 && dl_sv <= std::max(25, static_cast<int>(0.15 * max_l_sv)));

@@ -1629,7 +1629,7 @@ inline int run_chiasm_call(const CallConfig& cfg) {
     std::ofstream ofs(cfg.out_vcf);
     if (!ofs) throw std::runtime_error("Cannot open output VCF: " + cfg.out_vcf);
     ofs << "##fileformat=VCFv4.3\n";
-    ofs << "##source=CHIASM-v1.2.0\n";
+    ofs << "##source=CHIASM-v1.2.1\n";
     for (const auto& c : contigs) {
         ofs << "##contig=<ID=" << c.first << ",length=" << c.second << ">\n";
     }

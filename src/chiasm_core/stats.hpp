@@ -135,7 +135,7 @@ inline MultiallelicPL compute_multiallelic_pl(int n_ref, int n_a1, int n_a2, dou
     double e = std::clamp(e_err, 1e-4, 0.15);
     double eh = std::clamp(std::max(e_hom, 0.03), 0.02, 0.25);
     int n_tot = n_ref + n_a1 + n_a2;
-    // Exact overdispersed Dirichlet-Multinomial log-likelihood (k_dm = 45, matching biallelic Beta-Binomial!)
+    // Exact overdispersed Dirichlet-Multinomial log-likelihood (k_dm = 120, matching biallelic Beta-Binomial!)
     double k_dm = 120.0;
     auto ll3_dm = [&](double p0, double p1, double p2) {
         double a0 = std::max(1e-4, p0 * k_dm);

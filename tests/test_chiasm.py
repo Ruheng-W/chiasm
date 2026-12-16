@@ -33,7 +33,7 @@ def _write_bam(tmp_path, fname, chrom, clen, reads_fn, fmt="bam", ref_fa=None):
 
 
 def test_version_and_api():
-    assert chiasm.__version__ == "1.2.0"
+    assert chiasm.__version__ == "1.2.1"
     assert callable(chiasm.call_variants)
     assert callable(chiasm.calibrate_channel)
 
@@ -328,8 +328,9 @@ def test_regression_v110_pl_gt_zero_readname_perm160x_and_single_strand_clip(tmp
     assert len(sv_calls) == 0, f"Single-strand soft-clip artifact falsely emitted SV: {sv_calls}"
 
 
+@pytest.mark.skipif(not HAS_PYSAM, reason='pysam required')
 def test_regression_v120_base_hp_fallback_score_locus_and_cigar_seek(tmp_path):
-    """Regression tests for v1.2.0: sparse HP base fallback, exact public score_locus,
+    """Regression tests for v1.2.1: sparse HP base fallback, exact public score_locus,
     no mosaic indels, and CigarIndex flanking-indel parity at env_beg."""
     import pysam
 
@@ -402,3 +403,72 @@ def test_regression_v120_base_hp_fallback_score_locus_and_cigar_seek(tmp_path):
     for rec in pysam.VariantFile(out_vcf):
         if len(rec.ref) != len(rec.alts[0]):
             assert rec.info.get("VCLASS") != "MOSAIC"
+
+
+@pytest.mark.skipif(not HAS_PYSAM, reason="pysam required")
+def test_regression_v121_pe_tail_sv_calibration(tmp_path):
+    """Regression test: 4-5 random heavy-tail paired-end insert outliers with normal depth (DR~1.0)
+    must NOT trigger a false-positive PE-only DEL call."""
+    import pysam
+
+    rng = np.random.default_rng(77)
+    ref_seq = "".join(rng.choice(list("ACGT"), size=20000))
+    ref_fa = str(tmp_path / "pe_null.fa")
+    with open(ref_fa, "w") as f:
+        f.write(f">chr1\n{ref_seq}\n")
+    pysam.faidx(ref_fa)
+
+    bam_p = str(tmp_path / "pe_null.bam")
+    hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": len(ref_seq)}]}
+    recs = []
+    # 30x normal paired-end coverage (mean insert 400 bp, sd 40 bp) across 20 kb
+    for i in range(2000):
+        pos1 = int(rng.integers(200, 19000))
+        ins = int(np.clip(rng.normal(400, 40), 250, 580))
+        pos2 = pos1 + ins - 150
+        for mate, (p, flg, mp, tl) in enumerate([
+            (pos1, 99, pos2, ins),
+            (pos2, 147, pos1, -ins),
+        ]):
+            a = pysam.AlignedSegment()
+            a.query_name = f"norm_{i}"
+            a.query_sequence = ref_seq[p:p + 150]
+            a.flag = flg
+            a.reference_id = 0
+            a.reference_start = p
+            a.mapping_quality = 60
+            a.cigar = [(0, 150)]
+            a.next_reference_id = 0
+            a.next_reference_start = mp
+            a.template_length = tl
+            a.query_qualities = pysam.qualitystring_to_array("I" * 150)
+            recs.append(a)
+    # Inject 7 discordant long-insert tail pairs around pos=10000 with NO depth drop (DR ~ 1.0)
+    # (reproduces the v1.2.0 false-positive PE-only DEL; v1.2.1 rejects it cleanly)
+    for i in range(7):
+        p1 = 9800 + i * 5
+        p2 = 10450 + i * 5
+        for p, flg, mp, tl in [(p1, 97, p2, p2 + 150 - p1), (p2, 145, p1, -(p2 + 150 - p1))]:
+            a = pysam.AlignedSegment()
+            a.query_name = f"tail_{i}"
+            a.query_sequence = ref_seq[p:p + 150]
+            a.flag = flg
+            a.reference_id = 0
+            a.reference_start = p
+            a.mapping_quality = 60
+            a.cigar = [(0, 150)]
+            a.next_reference_id = 0
+            a.next_reference_start = mp
+            a.template_length = tl
+            a.query_qualities = pysam.qualitystring_to_array("I" * 150)
+            recs.append(a)
+    recs.sort(key=lambda x: x.reference_start)
+    with pysam.AlignmentFile(bam_p, "wb", header=hdr) as fout:
+        for a in recs:
+            fout.write(a)
+    pysam.index(bam_p)
+
+    out_vcf = str(tmp_path / "pe_null.vcf")
+    chiasm.call_variants(bam_p, ref_fa, out_vcf, threads=2)
+    svs = [r for r in pysam.VariantFile(out_vcf) if r.info.get("VCLASS") == "SV"]
+    assert len(svs) == 0, f"Unexpected PE-tail FP SVs at normal depth: {[(r.pos, r.info.get('SVTYPE')) for r in svs]}"
