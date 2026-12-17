@@ -2,6 +2,9 @@
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/chiasm/blob/main/paper/CHIASM.pdf)
 
+
+https://github.com/user-attachments/assets/ba9e2815-7965-4fe7-ad53-b75e775531ba
+
 **Unified, zero-tuning SNP, indel, mosaic, and structural variant calling across Illumina, PacBio HiFi, and Oxford Nanopore reads — with zero platform flags.**
 
 CHIASM (`chiasm` v1.3.0) replaces fragmented multi-tool pipelines (`bcftools`, `FreeBayes`, `Sniffles2`, `cuteSV`) with a single native C++20/OpenMP streaming engine (`htslib`-backed, BAM and CRAM) that infers sequencing error physics directly from the input alignments and jointly emits read-phased SNPs, indels (1–49 bp), subclonal mosaics, and structural variants (`DEL`, `INS`, `INV`, `DUP` $\ge 50$ bp) in VCF v4.3.
