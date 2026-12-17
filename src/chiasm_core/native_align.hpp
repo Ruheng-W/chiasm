@@ -1439,7 +1439,7 @@ inline AlignStats native_align_to_bam(
         sam_hdr_add_line(hdr.get(), "SQ", "SN", r.name.c_str(), "LN", slen.c_str(), nullptr);
     }
     sam_hdr_add_line(hdr.get(), "RG", "ID", sample_name.c_str(), "SM", sample_name.c_str(), nullptr);
-    sam_hdr_add_line(hdr.get(), "PG", "ID", "chiasm-align", "PN", "chiasm-align", "VN", "1.4.0", nullptr);
+    sam_hdr_add_line(hdr.get(), "PG", "ID", "chiasm-align", "PN", "chiasm-align", "VN", "1.5.0", nullptr);
 
     auto write_alns_to_bam = [&](const std::string& bam_dest, const std::vector<BuiltAln>& alns) {
         SamFileLocalPtr fp(sam_open(bam_dest.c_str(), "wb"));
@@ -1557,7 +1557,7 @@ inline AlignStats native_align_to_bam(
                         }
                         double diff_as = std::max(0.0, (double)(as1 - as2));
                         int mq_as = (int)std::llround(std::min(60.0, diff_as * 1.204));
-                        ba.mapq = std::min<uint8_t>(ba.mapq, (uint8_t)std::clamp(mq_as, 0, 60));
+                        ba.mapq = (uint8_t)std::clamp(mq_as, 0, 60);
                     }
                     dst.push_back(std::move(ba));
                 }

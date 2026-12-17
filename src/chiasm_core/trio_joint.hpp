@@ -1186,6 +1186,9 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
         }
     }
     const std::array<double, 3> LOG_PI_PAR = {std::log(pi_par[0]), std::log(pi_par[1]), std::log(pi_par[2])};
+    const double q_alt_hap = std::clamp(0.5 * pi_par[1] + pi_par[2], 1e-4, 1.0 - 1e-4);
+    const std::array<double, 3> LOG_PI_PAR_HAP = {std::log(1.0 - q_alt_hap), -1e30, std::log(q_alt_hap)};
+    auto log_pi_for = [&](int pl, int g) -> double { return (pl == 1) ? LOG_PI_PAR_HAP[g] : LOG_PI_PAR[g]; };
 
     auto log_trans = [&](int a, int pg) -> double {
         if (pg == 0) return (a == 0) ? LOG_1_MU : LOG_MU;
@@ -1302,7 +1305,7 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
                         else if (male_chrY) l_tr = log_trans(a, g_p);
                         else                l_tr = log_trans(a, g_p) + log_trans(b, g_m);
                         double lp = ll_c[gc] + gpat.ll[g_p] + gmat.ll[g_m] + l_tr
-                                  + LOG_PI_PAR[g_p] + LOG_PI_PAR[g_m];
+                                  + log_pi_for(pl_p, g_p) + log_pi_for(pl_m, g_m);
                         if (lp > best_lp) { best_lp = lp; map_p = g_p; map_m = g_m; }
                         post_c_unphased[uc] = log_sum_exp(post_c_unphased[uc], lp);
                         if (gc == 1) post_c_01 = log_sum_exp(post_c_01, lp);
@@ -1320,11 +1323,13 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
                 int a = (gc == 2 || gc == 3) ? 1 : 0;
                 int b = (gc == 1 || gc == 3) ? 1 : 0;
                 int uc = a + b;
-                double log_pa = -1e30;
-                for (int g_p = 0; g_p < 3; ++g_p) log_pa = log_sum_exp(log_pa, log_trans(a, g_p) + LOG_PI_PAR[g_p]);
+                double log_pa = male_chrX ? 0.0 : -1e30;
+                if (!male_chrX) {
+                    for (int g_p = 0; g_p < 3; ++g_p) log_pa = log_sum_exp(log_pa, log_trans(a, g_p) + LOG_PI_PAR[g_p]);
+                }
                 for (int g_m = 0; g_m < 3; ++g_m) {
                     if (pl_m == 1 && g_m == 1) continue;
-                    double lp = ll_c[gc] + gmat.ll[g_m] + log_pa + log_trans(b, g_m) + LOG_PI_PAR[g_m];
+                    double lp = ll_c[gc] + gmat.ll[g_m] + log_pa + log_trans(b, g_m) + log_pi_for(pl_m, g_m);
                     if (lp > best_lp) { best_lp = lp; map_m = g_m; }
                     post_c_unphased[uc] = log_sum_exp(post_c_unphased[uc], lp);
                     if (gc == 1) post_c_01 = log_sum_exp(post_c_01, lp);
@@ -1340,11 +1345,13 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
                 int a = (gc == 2 || gc == 3) ? 1 : 0;
                 int b = (gc == 1 || gc == 3) ? 1 : 0;
                 int uc = a + b;
-                double log_pb = -1e30;
-                for (int g_m = 0; g_m < 3; ++g_m) log_pb = log_sum_exp(log_pb, log_trans(b, g_m) + LOG_PI_PAR[g_m]);
+                double log_pb = male_chrY ? 0.0 : -1e30;
+                if (!male_chrY) {
+                    for (int g_m = 0; g_m < 3; ++g_m) log_pb = log_sum_exp(log_pb, log_trans(b, g_m) + LOG_PI_PAR[g_m]);
+                }
                 for (int g_p = 0; g_p < 3; ++g_p) {
                     if (pl_p == 1 && g_p == 1) continue;
-                    double lp = ll_c[gc] + gpat.ll[g_p] + log_trans(a, g_p) + log_pb + LOG_PI_PAR[g_p];
+                    double lp = ll_c[gc] + gpat.ll[g_p] + log_trans(a, g_p) + log_pb + log_pi_for(pl_p, g_p);
                     if (lp > best_lp) { best_lp = lp; map_p = g_p; }
                     post_c_unphased[uc] = log_sum_exp(post_c_unphased[uc], lp);
                     if (gc == 1) post_c_01 = log_sum_exp(post_c_01, lp);
@@ -1360,7 +1367,7 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
             for (int gc = 0; gc < 4; ++gc) {
                 if (pl_c == 1 && (gc == 1 || gc == 2)) continue;
                 int uc = (gc == 0) ? 0 : (gc == 3 ? 2 : 1);
-                double lp = ll_c[gc] + lp_prior[gc];
+                double lp = ll_c[gc] + ((pl_c == 1) ? LOG_PI_PAR_HAP[uc] : lp_prior[gc]);
                 if (lp > best_lp) { best_lp = lp; }
                 post_c_unphased[uc] = log_sum_exp(post_c_unphased[uc], lp);
                 if (gc == 1) post_c_01 = log_sum_exp(post_c_01, lp);
@@ -1602,7 +1609,7 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
 
     std::ostringstream hdr_ss;
     hdr_ss << "##fileformat=VCFv4.3\n";
-    hdr_ss << "##source=CHIASM-TrioJoint-v1.4.0\n";
+    hdr_ss << "##source=CHIASM-TrioJoint-v1.5.0\n";
     for (size_t t = 0; t < ref_names.size(); ++t) {
         hdr_ss << "##contig=<ID=" << ref_names[t] << ",length=" << ref_seqs[t].size() << ">\n";
     }
@@ -1671,8 +1678,13 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
             int ma_dp = std::max(gp.dp, gp2.dp);
             int ma_a1 = gp.ad_alt, ma_a2 = gp2.ad_alt;
             int ma_ref = std::max(0, ma_dp - ma_a1 - ma_a2);
-            double e_ma = ma_is_snp ? prob_col.cm.e_sub_mean[0] : prob_col.cm.indel_err(0, (rv.pos0 >= 0 && (size_t)rv.pos0 < ref_seqs[(size_t)rv.tid].size() ? local_tandem_repeat_len(ref_seqs[(size_t)rv.tid], (size_t)rv.pos0) : 1), 1, false);
-            auto mpl = compute_multiallelic_pl(ma_ref, ma_a1, ma_a2, e_ma, prob_col.cm.e_hom_sub_emp, prob_col.cm.total_err_rate);
+            int ma_tr_l = (!ma_is_snp && rv.pos0 >= 0 && (size_t)rv.pos0 < ref_seqs[(size_t)rv.tid].size())
+                ? local_tandem_repeat_len(ref_seqs[(size_t)rv.tid], (size_t)rv.pos0) : 1;
+            int ma_dl = static_cast<int>(rv.alt.size()) - static_cast<int>(rv.ref.size());
+            if (ma_dl == 0) ma_dl = 1;
+            bool ma_php = !ma_is_snp && is_pure_hp_indel(ref_seqs[(size_t)rv.tid], rv.pos0, rv.ref, rv.alt);
+            double e_ma = ma_is_snp ? prob_col.cm.e_sub_mean[0] : prob_col.cm.indel_err(0, ma_tr_l, ma_dl, ma_php);
+            auto mpl = compute_multiallelic_pl(ma_ref, ma_a1, ma_a2, e_ma, prob_col.cm.e_hom_sub_emp, 0.0, prob_col.cm.k_het_emp);
             // Guarantee PL[1/2] == 0 strictly on coalesced multiallelics
             if (mpl.pl[4] != 0) {
                 int sh = mpl.pl[4];
@@ -1700,8 +1712,8 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
                 int dp = std::max(g1.dp, g2.dp);
                 int a1 = g1.ad_alt, a2 = g2.ad_alt;
                 int rf = std::max(0, dp - a1 - a2);
-                double e_p = ma_is_snp ? pcm.e_sub_mean[0] : pcm.indel_err(0, (rv.pos0 >= 0 && (size_t)rv.pos0 < ref_seqs[(size_t)rv.tid].size() ? local_tandem_repeat_len(ref_seqs[(size_t)rv.tid], (size_t)rv.pos0) : 1), 1, false);
-                auto pm = compute_multiallelic_pl(rf, a1, a2, e_p, pcm.e_hom_sub_emp, pcm.total_err_rate);
+                double e_p = ma_is_snp ? pcm.e_sub_mean[0] : pcm.indel_err(0, ma_tr_l, ma_dl, ma_php);
+                auto pm = compute_multiallelic_pl(rf, a1, a2, e_p, pcm.e_hom_sub_emp, 0.0, pcm.k_het_emp);
                 // Select GT strictly from argmin(pm.pl) so PL[GT] == 0 always holds!
                 static const char* MA_GTS[6] = {"0/0", "0/1", "1/1", "0/2", "1/2", "2/2"};
                 int best_k = 0;

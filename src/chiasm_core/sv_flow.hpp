@@ -173,6 +173,38 @@ inline bool parse_int64_safe(const std::string& s, int64_t& out) {
     return (res.ec == std::errc() && res.ptr == s.data() + s.size());
 }
 
+// Extract original-read query slice [qb, qe) oriented to the forward reference strand.
+inline std::string extract_orig_qseq_oriented(const bam1_t* b, uint8_t p_rev, int qb, int qe, bool want_revcomp) {
+    int qlen = b->core.l_qseq;
+    qb = std::clamp(qb, 0, qlen);
+    qe = std::clamp(qe, qb, qlen);
+    if (qe <= qb || (qe - qb) > 30000) return "";
+    uint8_t* seq = bam_get_seq(b);
+    std::string out;
+    out.reserve(static_cast<size_t>(qe - qb));
+    auto comp_b = [](char c) -> char {
+        switch (c) {
+            case 'A': return 'T'; case 'T': return 'A';
+            case 'C': return 'G'; case 'G': return 'C';
+            default: return 'N';
+        }
+    };
+    if (p_rev == 0) {
+        if (!want_revcomp) {
+            for (int qi = qb; qi < qe; ++qi) out.push_back(bam_base2acgtn(bam_seqi(seq, qi)));
+        } else {
+            for (int qi = qe - 1; qi >= qb; --qi) out.push_back(comp_b(bam_base2acgtn(bam_seqi(seq, qi))));
+        }
+    } else {
+        if (want_revcomp) {
+            for (int qi = qlen - qe; qi < qlen - qb; ++qi) out.push_back(bam_base2acgtn(bam_seqi(seq, qi)));
+        } else {
+            for (int qi = qlen - 1 - qb; qi >= qlen - qe; --qi) out.push_back(comp_b(bam_base2acgtn(bam_seqi(seq, qi))));
+        }
+    }
+    return out;
+}
+
 // Query-Ordered Multi-Segment Split-Read SV Parser (malformed-tag safe, never throws)
 inline void extract_sa_sv_signatures(
     const bam1_t* b,
@@ -277,13 +309,7 @@ inline void extract_sa_sv_signatures(
                     int64_t ins_p = (A.rev == 0) ? A.rend : C.rend;
                     int32_t q_ins_len = std::max<int32_t>(static_cast<int32_t>(ilen), B.qend - B.qbeg);
                     if (ins_p >= chunk_beg && ins_p < chunk_end && q_ins_len >= 50 && q_ins_len <= 50000) {
-                        std::string iseq;
-                        uint8_t* seq = bam_get_seq(b);
-                        int qb = std::clamp(B.qbeg, 0, qlen), qe = std::clamp(B.qend, qb, qlen);
-                        if (!p_rev && qe > qb && (qe - qb) <= 30000) {
-                            iseq.reserve(qe - qb);
-                            for (int qi = qb; qi < qe; ++qi) iseq.push_back(bam_base2acgtn(bam_seqi(seq, qi)));
-                        }
+                        std::string iseq = extract_orig_qseq_oriented(b, p_rev, B.qbeg, B.qend, A.rev == 1);
                         out_sigs.push_back({SvType::INS, ins_p, ins_p, q_ins_len,
                                             read_id, A.rev, mq, 1, 0.5f, std::move(iseq)});
                         used_inv[i] = used_inv[i + 1] = 1;
@@ -303,7 +329,7 @@ inline void extract_sa_sv_signatures(
         const auto& B = segs[i + 1];
         uint8_t min_mq = std::min(A.mq, B.mq);
         if (std::max(A.mq, B.mq) < 15) continue;
-        if (std::abs(B.rpos - A.rpos) > 300000) continue;
+        if (std::abs(B.rpos - A.rpos) > 50000000) continue;
 
         if (A.rev != B.rev) {
             int64_t inv_beg = (A.rev == 0) ? std::min(A.rend, B.rpos) : std::min(B.rend, A.rpos);
@@ -340,14 +366,7 @@ inline void extract_sa_sv_signatures(
                 int64_t ins_pos = (A.rev == 0) ? A.rend : A.rpos;
                 int32_t ilen = static_cast<int32_t>(-net_diff);
                 if (ins_pos >= chunk_beg && ins_pos < chunk_end) {
-                    std::string iseq;
-                    uint8_t* seq = bam_get_seq(b);
-                    int qb = std::clamp(A.qend, 0, qlen);
-                    int qe = std::clamp(B.qbeg, qb, qlen);
-                    if (!p_rev && qe > qb && (qe - qb) <= 30000) {
-                        iseq.reserve(qe - qb);
-                        for (int qi = qb; qi < qe; ++qi) iseq.push_back(bam_base2acgtn(bam_seqi(seq, qi)));
-                    }
+                    std::string iseq = extract_orig_qseq_oriented(b, p_rev, A.qend, B.qbeg, A.rev == 1);
                     out_sigs.push_back({SvType::INS, ins_pos, ins_pos, ilen,
                                         read_id, A.rev, min_mq, 1, 0.5f, std::move(iseq)});
                 }
@@ -367,7 +386,8 @@ inline std::vector<SvCall> call_structural_variants(
     const std::vector<int64_t>& read_ps_id,
     const ChannelModel& cm,
     bool enable_flow_kirchhoff,
-    bool enable_cavity_split
+    bool enable_cavity_split,
+    int chrom_ploidy = 2
 ) {
     std::vector<SvCall> calls;
     if (sigs.empty()) return calls;
@@ -553,11 +573,11 @@ inline std::vector<SvCall> call_structural_variants(
         int pe_s1 = (n_bp_sig == 0) ? s1_sup : (n_pe_sig - pe_s0);
         AlleleScore sc_bp = (n_bp_sig > 0) ? score_biallelic_locus(
             bp_s0, n0, bp_s1, n1, e_sv_bp, kappa_sv_bp, e_sv_bp, kappa_sv_bp,
-            cm.log_pi_art_ratio, 0.0, 0.0, sv_cav, alt_err_hom, false, 0.02, false, cm.k_het_emp, cm.k_hom_emp
+            cm.log_pi_art_ratio, 0.0, 0.0, sv_cav, alt_err_hom, false, 0.02, false, cm.k_het_emp, cm.k_hom_emp, 7.0, chrom_ploidy
         ) : AlleleScore{};
         AlleleScore sc_pe = (n_pe_sig > 0) ? score_biallelic_locus(
             pe_s0, n0, pe_s1, n1, e_sv_pe, kappa_sv_pe, e_sv_pe, kappa_sv_pe,
-            cm.log_pi_art_ratio, 0.0, 0.0, (n_bp_sig == 0 ? sv_cav : CavityCounts{}), alt_err_hom, false, 0.02, false, kappa_sv_pe, kappa_sv_pe
+            cm.log_pi_art_ratio, 0.0, 0.0, (n_bp_sig == 0 ? sv_cav : CavityCounts{}), alt_err_hom, false, 0.02, false, kappa_sv_pe, kappa_sv_pe, 7.0, chrom_ploidy
         ) : AlleleScore{};
         AlleleScore sc = (n_bp_sig > 0 && (n_pe_sig == 0 || sc_bp.log_bf_net >= sc_pe.log_bf_net)) ? sc_bp : sc_pe;
         double bf_bp = (n_bp_sig > 0) ? sc_bp.log_bf_net : 0.0;
@@ -573,10 +593,11 @@ inline std::vector<SvCall> call_structural_variants(
         }
 
         // Exact two-sided re-marginalization with Kirchhoff depth evidence!
-        double ll_01_tot = sc.ll_01 + depth_lr_het;
+        double ll_01_tot = (chrom_ploidy == 1) ? -1e30 : (sc.ll_01 + depth_lr_het);
         double ll_11_tot = sc.ll_11 + depth_lr_hom;
-        double ll_dip_depth = log_sum_exp(ll_01_tot, ll_11_tot) - std::log(2.0);
-        double depth_delta = ll_dip_depth - (log_sum_exp(sc.ll_01, sc.ll_11) - std::log(2.0));
+        double ll_dip_depth = (chrom_ploidy == 1) ? ll_11_tot : (log_sum_exp(ll_01_tot, ll_11_tot) - std::log(2.0));
+        double ll_dip_base = (chrom_ploidy == 1) ? sc.ll_11 : (log_sum_exp(sc.ll_01, sc.ll_11) - std::log(2.0));
+        double depth_delta = ll_dip_depth - ll_dip_base;
         double log_bf_tot = sc.log_bf_net + depth_delta;
 
         // Single unified continuous SV acceptance: depth-coupled log-BF directly integrates two-sided depth LLR!
@@ -599,8 +620,9 @@ inline std::vector<SvCall> call_structural_variants(
         }
         if (best_ps <= 0) ph = 0; // Never emit phased GT without a valid PS block!
 
+        if (chrom_ploidy == 1) { ph = 0; ll_01_tot = -1e30; }
         double g0 = sc.ll_00, g1 = ll_01_tot, g2 = ll_11_tot;
-        int best_gt = (g2 > g1) ? 2 : 1;
+        int best_gt = (chrom_ploidy == 1 || g2 > g1) ? 2 : 1;
         // Guarantee best_gt strictly matches minimum PL (g0 never wins since log_bf_tot >= 6.5)
         if (g0 > std::max(g1, g2)) return;
         double gmax = std::max({g0, g1, g2});
@@ -608,8 +630,13 @@ inline std::vector<SvCall> call_structural_variants(
             return std::clamp(static_cast<int>(std::llround(-10.0 * (g - gmax) / std::log(10.0))), 0, 999);
         };
         std::array<int, 3> pl = {to_pl(g0), to_pl(g1), to_pl(g2)};
-        auto spl = pl; std::sort(spl.begin(), spl.end());
-        int gq = std::clamp(spl[1], 0, 99);
+        int gq = 0;
+        if (chrom_ploidy == 1) {
+            gq = std::clamp(pl[0], 0, 99);
+        } else {
+            auto spl = pl; std::sort(spl.begin(), spl.end());
+            gq = std::clamp(spl[1], 0, 99);
+        }
 
         SvCall vc;
         vc.type = type;

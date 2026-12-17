@@ -232,6 +232,12 @@ struct ChannelModel {
     std::array<std::array<double, N_HPB>, 2> kappa_del_hp{};
     std::array<std::array<double, N_HPB>, 2> kappa_ins_hp{};
     std::array<std::array<std::array<double, 7>, N_HPB>, 2> p_rl{};
+    std::array<std::array<std::array<std::array<double, 7>, 4>, N_HPB>, 2> p_rl_base{};
+
+    inline double prl_at(int s, int hb, int b4, int d_idx) const {
+        if (b4 >= 0 && b4 < 4) return p_rl_base[s][hb][b4][d_idx];
+        return p_rl[s][hb][d_idx];
+    }
 
     double eps_chim = 0.002;
     double eps_mq_floor = 1e-4;
@@ -249,6 +255,7 @@ struct ChannelModel {
                 for (int b4 = 0; b4 < 4; ++b4) { e_del_hp_base[s][hb][b4] = 0.0005; e_ins_hp_base[s][hb][b4] = 0.0005; kappa_del_hp_base[s][hb][b4] = 1000.0; kappa_ins_hp_base[s][hb][b4] = 1000.0; }
                 kappa_del_hp[s][hb] = 1000.0; kappa_ins_hp[s][hb] = 1000.0;
                 p_rl[s][hb] = {0.0005, 0.0015, 0.008, 0.980, 0.008, 0.0015, 0.0005};
+                for (int b4 = 0; b4 < 4; ++b4) p_rl_base[s][hb][b4] = p_rl[s][hb];
             }
         }
     }
@@ -283,7 +290,7 @@ struct ChannelModel {
         double decay = indel_len_decay();
         if (is_pure_hp && hp_len >= 3) {
             int d_idx = std::clamp(3 + indel_len, 0, 6);
-            double prl = p_rl[s][b][d_idx];
+            double prl = prl_at(s, b, hp_base, d_idx);
             double hp_decay = std::clamp(decay + 0.20, 0.45, 0.80);
             double floor_e = (abs_l == 1) ? base_e : (base_e * std::pow(hp_decay, std::min(6, abs_l - 1)));
             return std::clamp(std::max(prl, floor_e), 1e-5, 0.48);
@@ -684,7 +691,7 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
     std::array<std::array<std::vector<std::pair<int,int>>, ChannelModel::N_HPB>, 2> del_kn, ins_kn;
     std::array<std::array<std::array<std::vector<std::pair<int, int>>, 4>, ChannelModel::N_HPB>, 2> del_kn_b, ins_kn_b;
     std::array<std::array<std::array<double, 7>, ChannelModel::N_HPB>, 2> rl_counts{};
-    struct SiteRL { int k_ind; int n_ind; std::array<int, 7> cnt; };
+    struct SiteRL { int k_ind; int n_ind; int b4; std::array<int, 7> cnt; };
     std::array<std::array<std::vector<SiteRL>, ChannelModel::N_HPB>, 2> site_rls;
     std::array<double, 2> tot_sub_mm = {0, 0}, tot_ins = {0, 0}, tot_del = {0, 0}, tot_bases = {0, 0};
     int64_t n_highdp_bio = 0, n_highdp_str_art = 0;
@@ -881,12 +888,12 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                     if (d0 >= 6 && site_rls[0][hb].size() < 4000) {
                         std::array<int, 7> c0{};
                         for (int d = 0; d < 7; ++d) c0[d] = (d == 3) ? std::max(0, d0 - dl0 - in0) : anchor_rl_s0[i][d];
-                        site_rls[0][hb].push_back({dl0 + in0, d0, c0});
+                        site_rls[0][hb].push_back({dl0 + in0, d0, b_next, c0});
                     }
                     if (d1 >= 6 && site_rls[1][hb].size() < 4000) {
                         std::array<int, 7> c1{};
                         for (int d = 0; d < 7; ++d) c1[d] = (d == 3) ? std::max(0, d1 - dl1 - in1) : anchor_rl_s1[i][d];
-                        site_rls[1][hb].push_back({dl1 + in1, d1, c1});
+                        site_rls[1][hb].push_back({dl1 + in1, d1, b_next, c1});
                     }
                 }
             }
@@ -1071,20 +1078,38 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
 
             double mu_tot = std::clamp(cm.e_del_hp[s][hb] + cm.e_ins_hp[s][hb], 1e-4, 0.45);
             double w_het_rl = std::clamp(1.0 - 4.0 * mu_tot, 0.0, 1.0);
+            std::array<std::array<double, 7>, 4> rl_cnt_b{};
+            std::array<int, 4> rl_nsites_b = {0, 0, 0, 0};
             for (const auto& srl : site_rls[s][hb]) {
                 int k_r = std::min(srl.k_ind, srl.n_ind), n_r = srl.n_ind;
+                double mu_use = (srl.b4 >= 0 && srl.b4 < 4)
+                    ? std::clamp(cm.e_del_hp_base[s][hb][srl.b4] + cm.e_ins_hp_base[s][hb][srl.b4], 1e-4, 0.48)
+                    : mu_tot;
+                double wh_use = std::clamp(1.0 - 4.0 * mu_use, 0.0, 1.0);
                 double resp_null = 1.0;
-                if (w_het_rl > 1e-3 && n_r >= 6) {
-                    double ll0 = std::log(0.95) + k_r * std::log(mu_tot) + (n_r - k_r) * std::log(1.0 - mu_tot);
-                    double ll_h = std::log(0.05 * w_het_rl) + n_r * std::log(0.5);
+                if (wh_use > 1e-3 && n_r >= 6) {
+                    double ll0 = std::log(0.95) + k_r * std::log(mu_use) + (n_r - k_r) * std::log(1.0 - mu_use);
+                    double ll_h = std::log(0.05 * wh_use) + n_r * std::log(0.5);
                     double m = std::max(ll0, ll_h);
                     resp_null = std::exp(ll0 - m) / (std::exp(ll0 - m) + std::exp(ll_h - m));
                 }
-                for (int d = 0; d < 7; ++d) rl_counts[s][hb][d] += resp_null * static_cast<double>(srl.cnt[d]);
+                for (int d = 0; d < 7; ++d) {
+                    double wv = resp_null * static_cast<double>(srl.cnt[d]);
+                    rl_counts[s][hb][d] += wv;
+                    if (srl.b4 >= 0 && srl.b4 < 4) rl_cnt_b[srl.b4][d] += wv;
+                }
+                if (srl.b4 >= 0 && srl.b4 < 4) rl_nsites_b[srl.b4]++;
             }
+            (void)w_het_rl;
             double rsum = 0.0;
             for (int d = 0; d < 7; ++d) rsum += rl_counts[s][hb][d] + 0.5;
             for (int d = 0; d < 7; ++d) cm.p_rl[s][hb][d] = (rl_counts[s][hb][d] + 0.5) / rsum;
+            // Empirical-Bayes base-stratified run-length kernel shrunk toward pooled p_rl (prior weight 20 reads)
+            for (int b4 = 0; b4 < 4; ++b4) {
+                double bs = 0.0;
+                for (int d = 0; d < 7; ++d) bs += rl_cnt_b[b4][d] + 20.0 * cm.p_rl[s][hb][d];
+                for (int d = 0; d < 7; ++d) cm.p_rl_base[s][hb][b4][d] = (rl_cnt_b[b4][d] + 20.0 * cm.p_rl[s][hb][d]) / bs;
+            }
         }
     }
 

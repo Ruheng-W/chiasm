@@ -6,6 +6,7 @@
 #include <numeric>
 #include <cstring>
 #include <string>
+#include <map>
 #include <unordered_map>
 #include <vector>
 #include <unordered_set>
@@ -40,13 +41,15 @@ inline std::string rle_decode(const std::vector<RleRun>& runs) {
     return s;
 }
 
-// Banded RLE-Forward Pair-HMM Log-Likelihood P(read | haplotype, ChannelModel)
-// Marginalizes over alignments within an adaptive band width.
+// Banded RLE-Forward Pair-HMM Log-Likelihood P(read | haplotype, ChannelModel).
+// Supports optional semi-global (glocal) alignment with free leading/trailing gaps on hap,
+// exact 1-bp RLE split/merge transitions, and run-length-scaled insertion/deletion/mismatch emissions.
 inline double rle_forward_loglik(const std::vector<RleRun>& rd,
                                  const std::vector<RleRun>& hap,
                                  const ChannelModel& cm,
                                  int strand,
-                                 int band = -1) {
+                                 int band = -1,
+                                 bool semi_global = false) {
     int n = static_cast<int>(rd.size());
     int m = static_cast<int>(hap.size());
     if (n == 0 || m == 0) return -1e9;
@@ -67,35 +70,64 @@ inline double rle_forward_loglik(const std::vector<RleRun>& rd,
     double lp_mism  = std::log(e_sub / 3.0);
     double lp_emit_ins = std::log(0.25);
 
-    // Self-calibrated adaptive band width from empirical indel error + length delta
+    auto emit_rl_fn = [&](int r_len, int h_len, int b4 = -1) -> double {
+        int delta = r_len - h_len;
+        int hb = hp_bucket(std::max(1, h_len));
+        if (delta >= -3 && delta <= 3) {
+            return std::log(std::max(1e-6, cm.prl_at(s, hb, b4, delta + 3)));
+        }
+        int excess = std::abs(delta) - 3;
+        return std::log(std::max(1e-6, cm.prl_at(s, hb, b4, delta < 0 ? 0 : 6))) - 1.5 * excess;
+    };
+
     if (band < 0) {
         int diff = std::abs(n - m);
         double expected_jitter = std::sqrt(static_cast<double>(std::max(n, m)) * (e_ins + e_del));
-        band = std::clamp(diff + static_cast<int>(std::ceil(4.0 * expected_jitter)) + 4, 8, 64);
+        band = std::clamp(diff + static_cast<int>(std::ceil(4.0 * expected_jitter)) + (semi_global ? 12 : 4), 10, 128);
     }
 
     const double NEG_INF = -1e30;
-    band = std::min(band, 64);
+    band = std::min(band, 128);
     int W = 2 * band + 1;
-    double M_prev[130], I_prev[130], D_prev[130];
-    double M_cur[130],  I_cur[130],  D_cur[130];
-    for (int x = 0; x < W; ++x) { M_prev[x] = I_prev[x] = D_prev[x] = NEG_INF; }
+    double M_prev[260], I_prev[260], D_prev[260];
+    double M_cur[260],  I_cur[260],  D_cur[260];
+    // 3-row ring buffer of exit state E(i, j) = logsumexp(M+lp_mm, I+lp_end_gap, D+lp_end_gap) for 1-bp split/merge
+    double E_p1[260], E_p2[260], E_p3[260], E_cur[260];
+    for (int x = 0; x < W; ++x) {
+        M_prev[x] = I_prev[x] = D_prev[x] = NEG_INF;
+        E_p1[x] = E_p2[x] = E_p3[x] = NEG_INF;
+    }
 
     auto col_idx = [&](int i, int j) -> int {
         int d = j - i + band;
         return (d >= 0 && d < W) ? d : -1;
     };
 
-    // Init (0, 0)
+    // Init row i = 0
     M_prev[band] = 0.0;
-    for (int j = 1; j <= std::min(m, band); ++j) {
-        int idx = col_idx(0, j);
-        int idx_l = col_idx(0, j - 1);
-        D_prev[idx] = (j == 1) ? (M_prev[idx_l] + lp_md) : (D_prev[idx_l] + lp_ext);
+    E_p1[band] = lp_mm;
+    if (semi_global) {
+        for (int j = 0; j <= std::min(m, band); ++j) {
+            int idx = col_idx(0, j);
+            M_prev[idx] = 0.0;
+            E_p1[idx] = lp_mm;
+        }
+    } else {
+        for (int j = 1; j <= std::min(m, band); ++j) {
+            int idx = col_idx(0, j);
+            int idx_l = col_idx(0, j - 1);
+            int hl = static_cast<int>(hap[j - 1].len);
+            double emit_d = (hl - 1) * lp_ext;
+            D_prev[idx] = ((j == 1) ? (M_prev[idx_l] + lp_md) : (D_prev[idx_l] + lp_ext)) + emit_d;
+            E_p1[idx] = D_prev[idx] + lp_end_gap;
+        }
     }
 
     for (int i = 1; i <= n; ++i) {
-        for (int x = 0; x < W; ++x) { M_cur[x] = I_cur[x] = D_cur[x] = NEG_INF; }
+        for (int x = 0; x < W; ++x) { M_cur[x] = I_cur[x] = D_cur[x] = E_cur[x] = NEG_INF; }
+        int rl = static_cast<int>(rd[i - 1].len);
+        double emit_i = lp_emit_ins + (rl - 1) * (lp_ext + lp_emit_ins);
+        bool can_split = (i >= 3 && rd[i - 2].len == 1 && rd[i - 3].base == rd[i - 1].base);
 
         int j_lo = std::max(0, i - band);
         int j_hi = std::min(m, i + band);
@@ -104,44 +136,79 @@ inline double rle_forward_loglik(const std::vector<RleRun>& rd,
             if (j == 0) {
                 int idx_u = col_idx(i - 1, 0);
                 if (idx_u >= 0) {
-                    I_cur[idx] = ((i == 1) ? (M_prev[idx_u] + lp_mi) : (I_prev[idx_u] + lp_ext)) + lp_emit_ins;
+                    I_cur[idx] = ((i == 1) ? (M_prev[idx_u] + lp_mi) : (I_prev[idx_u] + lp_ext)) + emit_i;
+                    E_cur[idx] = I_cur[idx] + lp_end_gap;
                 }
                 continue;
             }
-            // Match/Mismatch + Run-Length Transition Kernel
+            int hl = static_cast<int>(hap[j - 1].len);
+            double m_val = NEG_INF;
+
+            // Standard Match/Mismatch + Run-Length Transition Kernel
             int idx_diag = col_idx(i - 1, j - 1);
             if (idx_diag >= 0) {
-                double prev_best = log_sum_exp3(M_prev[idx_diag] + lp_mm,
-                                                I_prev[idx_diag] + lp_end_gap,
-                                                D_prev[idx_diag] + lp_end_gap);
-                double emit_base = (rd[i - 1].base == hap[j - 1].base) ? lp_match : lp_mism;
-                double emit_rl = 0.0;
+                double prev_best = E_p1[idx_diag];
                 if (rd[i - 1].base == hap[j - 1].base) {
-                    int delta = static_cast<int>(rd[i - 1].len) - static_cast<int>(hap[j - 1].len);
-                    int hb = hp_bucket(hap[j - 1].len);
-                    if (delta >= -3 && delta <= 3) {
-                        emit_rl = std::log(std::max(1e-6, cm.p_rl[s][hb][delta + 3]));
-                    } else {
-                        int excess = std::abs(delta) - 3;
-                        emit_rl = std::log(std::max(1e-6, cm.p_rl[s][hb][delta < 0 ? 0 : 6])) - 1.5 * excess;
-                    }
+                    m_val = prev_best + lp_match + emit_rl_fn(rl, hl, hap[j - 1].base);
+                } else {
+                    int ml = std::min(rl, hl);
+                    double len_pen = (rl > hl)
+                        ? (rl - hl) * (lp_ext + lp_emit_ins)
+                        : (hl - rl) * lp_ext;
+                    m_val = prev_best + ml * lp_mism + len_pen;
                 }
-                M_cur[idx] = prev_best + emit_base + emit_rl;
             }
-            // Insertion (consume read run i)
+            // 1-bp substitution-split transition: (i-3, j-1) -> (i, j) e.g. A7 -> A3 T1 A3
+            if (can_split && rd[i - 3].base == hap[j - 1].base) {
+                int idx_sp = col_idx(i - 3, j - 1);
+                if (idx_sp >= 0 && E_p3[idx_sp] > NEG_INF * 0.5) {
+                    int comb_r = static_cast<int>(rd[i - 3].len) + 1 + rl;
+                    double sp = E_p3[idx_sp] + lp_mism + emit_rl_fn(comb_r, hl, hap[j - 1].base);
+                    m_val = log_sum_exp(m_val, sp);
+                }
+            }
+            // 1-bp deletion-merge transition: (i-1, j-3) -> (i, j) e.g. A2 C1 A2 -> A4
+            if (j >= 3 && hap[j - 2].len == 1 && hap[j - 3].base == rd[i - 1].base && hap[j - 1].base == rd[i - 1].base) {
+                int idx_mg = col_idx(i - 1, j - 3);
+                if (idx_mg >= 0 && E_p1[idx_mg] > NEG_INF * 0.5) {
+                    int comb_h = static_cast<int>(hap[j - 3].len) + hl;
+                    double mg = E_p1[idx_mg] + lp_md + emit_rl_fn(rl, comb_h, rd[i - 1].base);
+                    m_val = log_sum_exp(m_val, mg);
+                }
+            }
+            M_cur[idx] = m_val;
+
+            // Insertion (consume read run i, scaled by run length)
             int idx_up = col_idx(i - 1, j);
             if (idx_up >= 0) {
-                I_cur[idx] = log_sum_exp(M_prev[idx_up] + lp_mi, I_prev[idx_up] + lp_ext) + lp_emit_ins;
+                I_cur[idx] = log_sum_exp(M_prev[idx_up] + lp_mi, I_prev[idx_up] + lp_ext) + emit_i;
             }
-            // Deletion (consume hap run j)
+            // Deletion (consume hap run j, scaled by run length)
             int idx_left = col_idx(i, j - 1);
             if (idx_left >= 0) {
-                D_cur[idx] = log_sum_exp(M_cur[idx_left] + lp_md, D_cur[idx_left] + lp_ext);
+                double emit_d = (hl - 1) * lp_ext;
+                D_cur[idx] = log_sum_exp(M_cur[idx_left] + lp_md, D_cur[idx_left] + lp_ext) + emit_d;
             }
+            E_cur[idx] = log_sum_exp3(M_cur[idx] + lp_mm, I_cur[idx] + lp_end_gap, D_cur[idx] + lp_end_gap);
         }
+        std::memcpy(E_p3, E_p2, W * sizeof(double));
+        std::memcpy(E_p2, E_p1, W * sizeof(double));
+        std::memcpy(E_p1, E_cur, W * sizeof(double));
         std::memcpy(M_prev, M_cur, W * sizeof(double));
         std::memcpy(I_prev, I_cur, W * sizeof(double));
         std::memcpy(D_prev, D_cur, W * sizeof(double));
+    }
+
+    if (semi_global) {
+        double acc = NEG_INF;
+        int j_lo = std::max(0, n - band);
+        int j_hi = std::min(m, n + band);
+        for (int j = j_lo; j <= j_hi; ++j) {
+            int idx = col_idx(n, j);
+            if (idx >= 0) acc = log_sum_exp(acc, log_sum_exp3(M_prev[idx], I_prev[idx], D_prev[idx]));
+        }
+        if (acc <= NEG_INF * 0.5) return -1e9;
+        return acc - std::log(static_cast<double>(m));
     }
 
     int end_idx = col_idx(n, m);
@@ -223,47 +290,94 @@ inline std::vector<std::pair<int, double>> convex_rl_deconvolve(
     return modes;
 }
 
-// Fast exact consensus sequence from a cluster of same-length/near-length inserted strings
-// (robust to high-error insertions without O(N^2) alignment!)
+// Frame-shift-free deterministic k-mer Jaccard medoid consensus for inserted sequences
+// (eliminates proportional-rescaling phase shifts on indel-bearing reads; strictly permutation-invariant).
 inline std::string consensus_insertion_seq(const std::vector<std::string>& seqs) {
     if (seqs.empty()) return "";
     if (seqs.size() == 1) return seqs[0];
-    // Pick median-length sequence as backbone template, then polish column-by-column
-    std::vector<size_t> lens(seqs.size());
-    for (size_t i = 0; i < seqs.size(); ++i) lens[i] = seqs[i].size();
+    std::vector<size_t> lens;
+    lens.reserve(seqs.size());
+    for (const auto& s : seqs) if (!s.empty()) lens.push_back(s.size());
+    if (lens.empty()) return "";
     std::sort(lens.begin(), lens.end());
     size_t med_len = lens[lens.size() / 2];
-    if (med_len == 0) return "";
-    if (med_len > 20000) {
-        // For ultra-long insertions pick sequence closest to median length
-        size_t best = 0;
-        for (size_t i = 1; i < seqs.size(); ++i) {
-            if (std::abs((int)seqs[i].size() - (int)med_len) < std::abs((int)seqs[best].size() - (int)med_len)) best = i;
-        }
-        return seqs[best];
-    }
-    // Positional majority vote rescaled proportionally onto med_len (fast O(N * L) consensus)
-    std::vector<std::array<int, 4>> cnt(med_len, {0, 0, 0, 0});
-    int used = 0;
+    int tol = std::max(3, static_cast<int>(0.30 * med_len));
+
+    std::vector<const std::string*> filt;
+    filt.reserve(seqs.size());
     for (const auto& s : seqs) {
-        if (s.empty()) continue;
-        // Skip extreme length outliers (>30% off median)
-        if (std::abs((int)s.size() - (int)med_len) > std::max(3, (int)(0.30 * med_len))) continue;
-        ++used;
-        for (size_t j = 0; j < med_len; ++j) {
-            size_t src_j = (s.size() == med_len) ? j : std::min(s.size() - 1, (j * s.size()) / med_len);
-            int b = base2idx(s[src_j]);
-            if (b >= 0) cnt[j][b]++;
+        if (!s.empty() && std::abs(static_cast<int>(s.size()) - static_cast<int>(med_len)) <= tol) {
+            filt.push_back(&s);
         }
     }
-    if (used == 0) return seqs[0];
-    std::string out(med_len, 'A');
-    for (size_t j = 0; j < med_len; ++j) {
-        int best_b = 0;
-        for (int b = 1; b < 4; ++b) if (cnt[j][b] > cnt[j][best_b]) best_b = b;
-        out[j] = idx2base(best_b);
+    if (filt.empty()) filt.push_back(&seqs[0]);
+    // Sort deterministically by distance to median length, then lexicographically (permutation-invariant)
+    std::sort(filt.begin(), filt.end(), [&](const std::string* a, const std::string* b) {
+        int da = std::abs(static_cast<int>(a->size()) - static_cast<int>(med_len));
+        int db = std::abs(static_cast<int>(b->size()) - static_cast<int>(med_len));
+        if (da != db) return da < db;
+        return *a < *b;
+    });
+    if (filt.size() == 1 || med_len > 20000) return *filt[0];
+
+    // Exact majority string for very short insertions (< 12 bp)
+    if (med_len < 12) {
+        std::map<std::string, int> freq;
+        for (const auto* sp : filt) if (sp->size() == med_len) freq[*sp]++;
+        if (!freq.empty()) {
+            auto best = freq.begin();
+            for (auto it = freq.begin(); it != freq.end(); ++it) if (it->second > best->second) best = it;
+            return best->first;
+        }
+        return *filt[0];
     }
-    return out;
+
+    // Bound pairwise Jaccard matrix to the 64 reads closest to median length for O(1) cluster time at high depth
+    size_t M = std::min<size_t>(filt.size(), 64);
+    int k = (med_len <= 300) ? 7 : 9;
+    uint32_t mask = (1u << (2 * k)) - 1u;
+    std::vector<std::vector<uint32_t>> km(M);
+    for (size_t i = 0; i < M; ++i) {
+        const std::string& s = *filt[i];
+        if (static_cast<int>(s.size()) < k) continue;
+        km[i].reserve(s.size() - k + 1);
+        uint32_t code = 0;
+        int run = 0;
+        for (char c : s) {
+            int b = base2idx(c);
+            if (b < 0) { run = 0; code = 0; continue; }
+            code = ((code << 2) | static_cast<uint32_t>(b)) & mask;
+            if (++run >= k) km[i].push_back(code);
+        }
+        std::sort(km[i].begin(), km[i].end());
+        km[i].erase(std::unique(km[i].begin(), km[i].end()), km[i].end());
+    }
+
+    size_t best_i = 0;
+    double best_score = -1.0;
+    for (size_t i = 0; i < M; ++i) {
+        if (km[i].empty()) continue;
+        double sum_j = 0.0;
+        for (size_t j = 0; j < M; ++j) {
+            if (i == j || km[j].empty()) continue;
+            // Sorted-vector intersection size
+            const auto& A = km[i];
+            const auto& B = km[j];
+            size_t ia = 0, ib = 0, inter = 0;
+            while (ia < A.size() && ib < B.size()) {
+                if (A[ia] == B[ib]) { ++inter; ++ia; ++ib; }
+                else if (A[ia] < B[ib]) ++ia;
+                else ++ib;
+            }
+            size_t uni = A.size() + B.size() - inter;
+            if (uni > 0) sum_j += static_cast<double>(inter) / static_cast<double>(uni);
+        }
+        if (sum_j > best_score + 1e-12) {
+            best_score = sum_j;
+            best_i = i;
+        }
+    }
+    return *filt[best_i];
 }
 
 // Soft-clip suffix-prefix overlap assembler: Stitch left- and right-soft-clipped short-read tails
@@ -542,18 +656,25 @@ struct CigarIndex {
 inline bool extract_read_window_seq_indexed(const bam1_t* b, const CigarIndex& cidx,
                                             int64_t env_beg, int64_t env_end,
                                             int64_t core_beg, int64_t core_end,
-                                            std::string& out_seq) {
+                                            std::string& out_seq,
+                                            int clip_pad = 0,
+                                            bool require_full_span = true) {
     int qlen = b->core.l_qseq;
     if (qlen <= 0 || cidx.aln_beg < 0) return false;
     int64_t phys_beg = cidx.aln_beg - cidx.l_sclip;
     int64_t phys_end = cidx.aln_end + cidx.r_sclip;
-    if (phys_beg > core_beg - 6 || phys_end < core_end + 6) return false;
+    if (require_full_span) {
+        if (phys_beg > core_beg - 6 || phys_end < core_end + 6) return false;
+    } else {
+        if (phys_end <= env_beg || phys_beg >= env_end) return false;
+    }
 
     uint32_t* cig = bam_get_cigar(b);
     int n_cig = b->core.n_cigar;
     int q_beg = -1, q_end = -1;
     if (env_beg <= cidx.aln_beg) {
-        q_beg = std::max(0, cidx.l_sclip - static_cast<int>(cidx.aln_beg - env_beg));
+        int want_left = static_cast<int>(cidx.aln_beg - env_beg) + (cidx.l_sclip > 0 ? clip_pad : 0);
+        q_beg = std::max(0, cidx.l_sclip - want_left);
     }
     auto cp = cidx.lower_seek(env_beg);
     int64_t rpos = cp.rpos;
@@ -580,9 +701,11 @@ inline bool extract_read_window_seq_indexed(const bam1_t* b, const CigarIndex& c
     }
     if (q_beg < 0) return false;
     if (q_end < 0) {
-        q_end = std::min(qlen, (qlen - cidx.r_sclip) + static_cast<int>(std::max<int64_t>(0, env_end - cidx.aln_end)));
+        int want_right = static_cast<int>(std::max<int64_t>(0, env_end - cidx.aln_end)) + (cidx.r_sclip > 0 ? clip_pad : 0);
+        q_end = std::min(qlen, (qlen - cidx.r_sclip) + want_right);
     }
-    if (q_end <= q_beg + 8 || q_end > qlen || q_end - q_beg > 300) return false;
+    int min_slice = require_full_span ? 9 : 25;
+    if (q_end - q_beg < min_slice || q_end > qlen || q_end - q_beg > 380) return false;
 
     uint8_t* seq = bam_get_seq(b);
     out_seq.clear();
@@ -757,6 +880,102 @@ inline std::vector<std::string> assemble_local_dbg_haplotypes(
         }
         if (!hit_cycle) break;
     }
+    return out;
+}
+
+inline std::vector<LocalAssembledVariant> extract_indels_from_hap_nw(
+    const std::string& ref_win,
+    const std::string& hap_seq,
+    int64_t env_beg,
+    const std::string& chrom_ref,
+    int64_t win_beg
+) {
+    std::vector<LocalAssembledVariant> out;
+    int n = static_cast<int>(ref_win.size());
+    int m = static_cast<int>(hap_seq.size());
+    if (hap_seq == ref_win || n < 10 || m < 10 || n > 260 || m > 320) return out;
+    int band = std::clamp(std::abs(n - m) + 20, 16, 128);
+    int W = 2 * band + 1;
+    const int NEG = -100000000;
+    std::vector<int> M((n + 1) * W, NEG), I((n + 1) * W, NEG), D((n + 1) * W, NEG);
+    std::vector<uint8_t> btM((n + 1) * W, 0), btI((n + 1) * W, 0), btD((n + 1) * W, 0);
+    auto ci = [&](int i, int j) -> int {
+        int d = j - i + band;
+        return (d >= 0 && d < W) ? (i * W + d) : -1;
+    };
+    M[ci(0, 0)] = 0;
+    for (int j = 1; j <= std::min(m, band); ++j) { int id = ci(0, j); if (id >= 0) { I[id] = -6 - (j - 1); btI[id] = (j == 1 ? 0 : 1); } }
+    for (int i = 1; i <= std::min(n, band); ++i) { int id = ci(i, 0); if (id >= 0) { D[id] = -6 - (i - 1); btD[id] = (i == 1 ? 0 : 2); } }
+    for (int i = 1; i <= n; ++i) {
+        int j_lo = std::max(1, i - band), j_hi = std::min(m, i + band);
+        for (int j = j_lo; j <= j_hi; ++j) {
+            int id = ci(i, j);
+            int sc = (ref_win[i - 1] == hap_seq[j - 1]) ? 2 : -4;
+            int pd = ci(i - 1, j - 1);
+            if (pd >= 0) {
+                int best = M[pd]; uint8_t src = 0;
+                if (I[pd] > best) { best = I[pd]; src = 1; }
+                if (D[pd] > best) { best = D[pd]; src = 2; }
+                M[id] = best + sc; btM[id] = src;
+            }
+            int pl = ci(i, j - 1);
+            if (pl >= 0) {
+                int o = M[pl] - 6, e = I[pl] - 1;
+                if (e > o) { I[id] = e; btI[id] = 1; } else { I[id] = o; btI[id] = 0; }
+            }
+            int pu = ci(i - 1, j);
+            if (pu >= 0) {
+                int o = M[pu] - 6, e = D[pu] - 1;
+                if (e > o) { D[id] = e; btD[id] = 2; } else { D[id] = o; btD[id] = 0; }
+            }
+        }
+    }
+    int eid = ci(n, m);
+    if (eid < 0) return out;
+    int st = 0; int bv = M[eid];
+    if (I[eid] > bv) { bv = I[eid]; st = 1; }
+    if (D[eid] > bv) { bv = D[eid]; st = 2; }
+    if (bv <= NEG / 2) return out;
+
+    // Traceback: collect contiguous I/D blocks
+    struct Op { int st; int i; int j; };
+    std::vector<Op> ops;
+    int i = n, j = m;
+    while (i > 0 || j > 0) {
+        int id = ci(i, j);
+        ops.push_back({st, i, j});
+        if (st == 0) { st = btM[id]; --i; --j; }
+        else if (st == 1) { st = btI[id]; --j; }
+        else { st = btD[id]; --i; }
+    }
+    std::reverse(ops.begin(), ops.end());
+    for (size_t k = 0; k < ops.size(); ) {
+        if (ops[k].st == 0) { ++k; continue; }
+        int cur_st = ops[k].st;
+        int i0 = ops[k].i - (cur_st == 2 ? 1 : 0);
+        int j0 = ops[k].j - (cur_st == 1 ? 1 : 0);
+        size_t k2 = k;
+        while (k2 < ops.size() && ops[k2].st == cur_st) ++k2;
+        int len = static_cast<int>(k2 - k);
+        if (len >= 1 && len < 50 && i0 >= 1 && j0 >= 1 && i0 + (cur_st == 2 ? len : 0) < n) {
+            int64_t p0 = env_beg + i0 - 1;
+            std::string ra, aa;
+            if (cur_st == 1) { // INS
+                ra = ref_win.substr(i0 - 1, 1);
+                aa = ra + hap_seq.substr(j0, len);
+            } else { // DEL
+                ra = ref_win.substr(i0 - 1, len + 1);
+                aa = ref_win.substr(i0 - 1, 1);
+            }
+            left_normalize_allele(chrom_ref, win_beg, p0, ra, aa);
+            int32_t dl = static_cast<int32_t>(aa.size()) - static_cast<int32_t>(ra.size());
+            if (dl != 0 && std::abs(dl) < 50) {
+                out.push_back({p0, std::move(ra), std::move(aa), dl, 0});
+            }
+        }
+        k = k2;
+    }
+    if (out.size() > 3) out.clear();
     return out;
 }
 

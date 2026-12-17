@@ -9,23 +9,18 @@
 namespace chiasm {
 
 // Sparse bipartite read-locus factor graph for Leave-One-Locus-Out Cavity Belief Propagation
-// Leave-one-locus-out cavity belief propagation over the read-locus factor graph.
 struct PhaseObservation {
     uint32_t read_idx;  // compact read/template index in chunk
     uint32_t locus_idx; // compact candidate-locus index in chunk
-    float llr;          // log P(read | Alt) - log P(read | Ref) (clamped to [-10, +10])
+    float llr;          // log P(read | Alt) - log P(read | Ref)
     uint8_t strand;     // 0=+, 1=-
     uint8_t is_alt;     // 1 if read supports alt allele, 0 if ref
 };
 
 struct CavityResult {
-    // Per-locus leave-one-locus-out cavity counts on Hap 0 vs Hap 1
-    // (a0, t0) = alt/total reads assigned to Hap 0 using ONLY flanking loci b' != b
-    // (a1, t1) = alt/total reads assigned to Hap 1 using ONLY flanking loci b' != b
-    // Within-haplotype strand breakdown for haplotype-context artifact checks
     struct LocusCavity {
         int a0 = 0, t0 = 0, a1 = 0, t1 = 0;
-    double a0_w = 0.0, t0_w = 0.0, a1_w = 0.0, t1_w = 0.0;
+        double a0_w = 0.0, t0_w = 0.0, a1_w = 0.0, t1_w = 0.0;
         int a0_s0 = 0, t0_s0 = 0, a0_s1 = 0, t0_s1 = 0;
         int a1_s0 = 0, t1_s0 = 0, a1_s1 = 0, t1_s1 = 0;
         double log_cav_het = 0.0;
@@ -33,9 +28,9 @@ struct CavityResult {
         bool within_hap_strand_ok = true;
         int8_t phase = 0;    // +1 => 1|0 (alt on H0), -1 => 0|1 (alt on H1), 0 => unphased
         int64_t ps_id = -1;  // phase block anchor position (1-based)
+
     };
     std::vector<LocusCavity> loci;
-    // Per-read posterior P(Z_r = H0) (for haplotype-pure SV/VNTR/indel re-consensus!)
     std::vector<float> read_p_h0;
     std::vector<int64_t> read_ps_id;
 };
@@ -44,7 +39,7 @@ inline CavityResult run_cavity_bp(
     uint32_t n_reads,
     uint32_t n_loci,
     const std::vector<int64_t>& locus_pos,
-    const std::vector<uint8_t>& is_anchor_het, // 1 for strong high-confidence heterozygous anchors
+    const std::vector<uint8_t>& is_anchor_het,
     const std::vector<PhaseObservation>& obs
 ) {
     CavityResult res;
@@ -53,7 +48,6 @@ inline CavityResult run_cavity_bp(
     res.read_ps_id.assign(n_reads, -1);
     if (n_reads == 0 || n_loci == 0 || obs.empty()) return res;
 
-    // Build adjacency lists: read -> obs indices, locus -> obs indices
     std::vector<std::vector<uint32_t>> read_adj(n_reads);
     std::vector<std::vector<uint32_t>> locus_adj(n_loci);
     for (uint32_t e = 0; e < obs.size(); ++e) {
@@ -61,27 +55,30 @@ inline CavityResult run_cavity_bp(
         locus_adj[obs[e].locus_idx].push_back(e);
     }
 
-    // Locus phase belief: phi[b] in [-1, +1] (+1 => alt on H0 [1|0], -1 => alt on H1 [0|1])
-    // Connected-component seeding via BFS from strongest anchor hets so phase signs align cleanly!
-    std::vector<double> phi(n_loci, 0.0);
+    // Connected-component seeding via BFS from anchor hets so each phase block has a single Z_2 gauge.
+    std::vector<double> phi_init(n_loci, 0.0);
     std::vector<int64_t> ps_block(n_loci, -1);
+    std::vector<int32_t> comp_of(n_loci, -1);
     std::vector<uint8_t> visited(n_loci, 0);
+    struct Comp {
+        int64_t ps_id = -1;
+        uint32_t root = 0;
+        std::vector<uint32_t> loci;
+    };
+    std::vector<Comp> comps;
 
-    // Pre-mark reads connecting >= 2 anchor hets
     for (uint32_t b0 = 0; b0 < n_loci; ++b0) {
         if (!is_anchor_het[b0] || visited[b0]) continue;
-        // Start a new phase block anchored at locus_pos[b0] + 1
         int64_t block_ps = locus_pos[b0] + 1;
         std::vector<uint32_t> q;
         q.push_back(b0);
         visited[b0] = 1;
-        phi[b0] = 1.0; // symmetry-breaking root: 1|0
+        phi_init[b0] = 1.0;
         ps_block[b0] = block_ps;
 
         size_t head = 0;
         while (head < q.size()) {
             uint32_t u = q[head++];
-            // Accumulate weighted couplings to neighbor anchor loci v via shared reads
             std::map<uint32_t, double> coup;
             for (uint32_t eu : locus_adj[u]) {
                 uint32_t r = obs[eu].read_idx;
@@ -92,7 +89,6 @@ inline CavityResult run_cavity_bp(
                     if (v == u || !is_anchor_het[v] || visited[v]) continue;
                     double lv = obs[ev].llr;
                     if (std::abs(lv) < 1.0) continue;
-                    // Same sign (both alt or both ref on same read) => positive cis coupling!
                     double sgn = ((lu > 0) == (lv > 0)) ? 1.0 : -1.0;
                     coup[v] += sgn * std::min(std::abs(lu), std::abs(lv));
                 }
@@ -100,94 +96,152 @@ inline CavityResult run_cavity_bp(
             for (const auto& kv : coup) {
                 uint32_t v = kv.first;
                 double w = kv.second;
-                if (std::abs(w) >= 3.5) { // requires >= ~2 concordant reads to link phase block
+                if (std::abs(w) >= 3.5) {
                     visited[v] = 1;
-                    phi[v] = (w > 0) ? phi[u] : -phi[u];
+                    phi_init[v] = (w > 0) ? phi_init[u] : -phi_init[u];
                     ps_block[v] = block_ps;
                     q.push_back(v);
                 }
             }
         }
-        // Single-locus isolated anchor has no phase partner -> keep ps_block = -1
         if (q.size() <= 1) {
             ps_block[b0] = -1;
-            phi[b0] = 0.0;
+            phi_init[b0] = 0.0;
+        } else {
+            int32_t cid = static_cast<int32_t>(comps.size());
+            for (uint32_t u : q) comp_of[u] = cid;
+            comps.push_back({block_ps, b0, std::move(q)});
         }
     }
 
-    // 3 Linear-Time Belief Propagation Refinement Sweeps on Anchor Hets
-    // Message read->locus and locus->read using exact tanh/atanh factor updates (damped, O(|E|))
-    std::vector<double> read_h_logit(n_reads, 0.0); // total log(P(Z_r=H0)/P(Z_r=H1)) from anchor hets
-    for (int sweep = 0; sweep < 15; ++sweep) {
-        std::fill(read_h_logit.begin(), read_h_logit.end(), 0.0);
-        for (uint32_t e = 0; e < obs.size(); ++e) {
-            uint32_t b = obs[e].locus_idx;
-            if (!is_anchor_het[b] || ps_block[b] < 0) continue;
-            double contrib = std::clamp(phi[b] * static_cast<double>(obs[e].llr), -6.0, 6.0);
-            read_h_logit[obs[e].read_idx] += contrib;
-        }
-        double max_delta = 0.0;
-        for (uint32_t b = 0; b < n_loci; ++b) {
-            if (!is_anchor_het[b] || ps_block[b] < 0) continue;
-            if (locus_pos[b] + 1 == ps_block[b]) continue;
-            double sum_coup = 0.0;
-            for (uint32_t e = 0; e < locus_adj[b].size(); ++e) {
-                uint32_t idx = locus_adj[b][e];
-                uint32_t r = obs[idx].read_idx;
-                double self_c = std::clamp(phi[b] * static_cast<double>(obs[idx].llr), -6.0, 6.0);
-                double cav_logit = read_h_logit[r] - self_c;
-                sum_coup += std::tanh(0.5 * cav_logit) * std::clamp(static_cast<double>(obs[idx].llr), -4.0, 4.0);
+    // Exact O(|E|) gauge-safe edge-message Ising BP within each connected phase block:
+    //   h_{r->b} = sum_{b' in c} v_{b'->r} - v_{b->r}
+    //   u_{r->b} = atanh(tanh(J_e) * tanh(h_{r->b}))
+    //   H_{b->r} = sum_{r'} u_{r'->b} - u_{r->b}
+    //   v_{b->r} = atanh(tanh(J_e) * tanh(H_{b->r}))
+    // Distinct phase blocks never share read sums, strictly preserving independent Z_2 gauges.
+    std::vector<double> u_r2b(obs.size(), 0.0);
+    std::vector<double> v_b2r(obs.size(), 0.0);
+    std::vector<double> read_sum(n_reads, 0.0);
+    std::vector<uint8_t> read_mark(n_reads, 0);
+    std::vector<uint32_t> touched_reads;
+
+    // Per-read (comp_id, total_v_sum) for reads touching each component (typically 0 or 1 entry per read).
+    std::vector<std::vector<std::pair<int32_t, double>>> read_comp_h(n_reads);
+    std::vector<double> read_best_abs(n_reads, 0.0);
+
+    constexpr double TANH_CAP = 1.0 - 1e-12;
+    for (int32_t cid = 0; cid < static_cast<int32_t>(comps.size()); ++cid) {
+        const auto& comp = comps[cid];
+        std::vector<uint32_t> c_edges;
+        touched_reads.clear();
+        for (uint32_t b : comp.loci) {
+            for (uint32_t e : locus_adj[b]) {
+                c_edges.push_back(e);
+                double J_e = std::clamp(0.5 * static_cast<double>(obs[e].llr), -12.0, 12.0);
+                v_b2r[e] = phi_init[b] * J_e;
+                u_r2b[e] = 0.0;
+                uint32_t r = obs[e].read_idx;
+                if (!read_mark[r]) { read_mark[r] = 1; touched_reads.push_back(r); }
             }
-            double new_phi = std::tanh(0.5 * sum_coup);
-            max_delta = std::max(max_delta, std::abs(new_phi - phi[b]));
-            phi[b] = new_phi;
         }
-        if (sweep >= 1 && max_delta < 1e-3) break;
+        std::vector<double> tJ(c_edges.size());
+        for (size_t i = 0; i < c_edges.size(); ++i) {
+            double J_e = std::clamp(0.5 * static_cast<double>(obs[c_edges[i]].llr), -12.0, 12.0);
+            tJ[i] = std::tanh(J_e);
+        }
+
+        for (int sweep = 0; sweep < 15; ++sweep) {
+            for (uint32_t r : touched_reads) read_sum[r] = 0.0;
+            for (uint32_t e : c_edges) read_sum[obs[e].read_idx] += v_b2r[e];
+
+            for (size_t i = 0; i < c_edges.size(); ++i) {
+                uint32_t e = c_edges[i];
+                double h_r2b = read_sum[obs[e].read_idx] - v_b2r[e];
+                double prod = std::clamp(tJ[i] * std::tanh(std::clamp(h_r2b, -20.0, 20.0)), -TANH_CAP, TANH_CAP);
+                u_r2b[e] = std::atanh(prod);
+            }
+
+            double max_delta = 0.0;
+            for (uint32_t b : comp.loci) {
+                if (b == comp.root) continue; // symmetry-breaking root keeps v_{b->r} = +J_e
+                double H_tot = 0.0;
+                for (uint32_t e : locus_adj[b]) H_tot += u_r2b[e];
+                for (uint32_t e : locus_adj[b]) {
+                    double H_b2r = H_tot - u_r2b[e];
+                    double J_e = std::clamp(0.5 * static_cast<double>(obs[e].llr), -12.0, 12.0);
+                    double prod = std::clamp(std::tanh(J_e) * std::tanh(std::clamp(H_b2r, -20.0, 20.0)), -TANH_CAP, TANH_CAP);
+                    double new_v = 0.5 * v_b2r[e] + 0.5 * std::atanh(prod);
+                    max_delta = std::max(max_delta, std::abs(new_v - v_b2r[e]));
+                    v_b2r[e] = new_v;
+                }
+            }
+            if (sweep >= 1 && max_delta < 1e-3) break;
+        }
+
+        for (uint32_t r : touched_reads) read_sum[r] = 0.0;
+        for (uint32_t e : c_edges) read_sum[obs[e].read_idx] += v_b2r[e];
+        for (uint32_t r : touched_reads) {
+            double h = read_sum[r];
+            read_comp_h[r].push_back({cid, h});
+            double ah = std::abs(h);
+            if (ah > read_best_abs[r] + 1e-9 ||
+                (std::abs(ah - read_best_abs[r]) <= 1e-9 && (res.read_ps_id[r] < 0 || comp.ps_id < res.read_ps_id[r]))) {
+                read_best_abs[r] = ah;
+                res.read_ps_id[r] = comp.ps_id;
+                double lg = std::clamp(2.0 * h, -24.0, 24.0);
+                res.read_p_h0[r] = static_cast<float>(1.0 / (1.0 + std::exp(-lg)));
+            }
+            read_sum[r] = 0.0;
+            read_mark[r] = 0;
+        }
     }
 
-    // Final read posteriors P(Z_r = H0)
-    std::fill(read_h_logit.begin(), read_h_logit.end(), 0.0);
-    for (uint32_t e = 0; e < obs.size(); ++e) {
-        uint32_t b = obs[e].locus_idx;
-        if (!is_anchor_het[b] || ps_block[b] < 0) continue;
-        read_h_logit[obs[e].read_idx] += std::clamp(phi[b] * static_cast<double>(obs[e].llr), -6.0, 6.0);
-        if (res.read_ps_id[obs[e].read_idx] < 0 || ps_block[b] < res.read_ps_id[obs[e].read_idx]) {
-            res.read_ps_id[obs[e].read_idx] = ps_block[b];
+    auto get_read_h_in_comp = [&](uint32_t r, int32_t cid) -> double {
+        for (const auto& pr : read_comp_h[r]) {
+            if (pr.first == cid) return pr.second;
         }
-    }
-    for (uint32_t r = 0; r < n_reads; ++r) {
-        double lg = std::clamp(read_h_logit[r], -20.0, 20.0);
-        res.read_p_h0[r] = static_cast<float>(1.0 / (1.0 + std::exp(-lg)));
-    }
+        return 0.0;
+    };
 
-    // Compute STRICTLY LEAVE-ONE-LOCUS-OUT cavity statistics for EVERY candidate locus b!
+    // Strictly leave-one-locus-out cavity statistics for every candidate locus b within a single Z_2 gauge.
     for (uint32_t b = 0; b < n_loci; ++b) {
         auto& lc = res.loci[b];
-        int64_t best_ps = ps_block[b];
-        std::map<int64_t, int> ps_votes;
+        int32_t best_cid = comp_of[b];
+        if (best_cid < 0) {
+            std::map<int32_t, int> c_votes;
+            for (uint32_t idx : locus_adj[b]) {
+                uint32_t r = obs[idx].read_idx;
+                for (const auto& pr : read_comp_h[r]) {
+                    if (std::abs(pr.second) >= 0.15) c_votes[pr.first]++;
+                }
+            }
+            int max_v = 0;
+            for (const auto& kv : c_votes) {
+                if (kv.second > max_v || (kv.second == max_v && best_cid >= 0 && comps[kv.first].ps_id < comps[best_cid].ps_id)) {
+                    max_v = kv.second;
+                    best_cid = kv.first;
+                }
+            }
+        }
+        if (best_cid < 0) continue;
+        int64_t best_ps = comps[best_cid].ps_id;
+        bool is_self_anc = (is_anchor_het[b] && comp_of[b] == best_cid);
 
         for (uint32_t idx : locus_adj[b]) {
             const auto& o = obs[idx];
-            double self_c = (is_anchor_het[b] && ps_block[b] >= 0)
-                          ? std::clamp(phi[b] * static_cast<double>(o.llr), -6.0, 6.0)
-                          : 0.0;
-            double cav_logit = read_h_logit[o.read_idx] - self_c;
-            if (std::abs(cav_logit) < 1e-4) continue;
-            double p_h0 = 1.0 / (1.0 + std::exp(-std::clamp(cav_logit, -20.0, 20.0)));
+            double h_tot = get_read_h_in_comp(o.read_idx, best_cid);
+            double h_r2b = h_tot - (is_self_anc ? v_b2r[idx] : 0.0);
+            if (std::abs(h_r2b) < 1e-4) continue;
+            double p_h0 = 1.0 / (1.0 + std::exp(-std::clamp(2.0 * h_r2b, -24.0, 24.0)));
             double conf = std::abs(2.0 * p_h0 - 1.0);
+            if (conf < 1e-4) continue;
 
-            if (best_ps < 0 && conf >= 0.3) {
-                for (uint32_t e2 : read_adj[o.read_idx]) {
-                    uint32_t b2 = obs[e2].locus_idx;
-                    if (b2 != b && ps_block[b2] >= 0) { ps_votes[ps_block[b2]]++; break; }
-                }
-            }
-
-            lc.t0_w += conf * p_h0;
-            lc.t1_w += conf * (1.0 - p_h0);
+            lc.t0_w += p_h0;
+            lc.t1_w += (1.0 - p_h0);
             if (o.is_alt) {
-                lc.a0_w += conf * p_h0;
-                lc.a1_w += conf * (1.0 - p_h0);
+                lc.a0_w += p_h0;
+                lc.a1_w += (1.0 - p_h0);
             }
             if (conf >= 0.64) {
                 if (p_h0 >= 0.5) {
@@ -202,28 +256,17 @@ inline CavityResult run_cavity_bp(
             }
         }
 
-        if (best_ps < 0 && !ps_votes.empty()) {
-            int max_v = 0;
-            for (const auto& kv : ps_votes) {
-                if (kv.second > max_v) { max_v = kv.second; best_ps = kv.first; }
-            }
-        }
-
-        // Leave-one-locus-out cavity exchangeability contrasts
         lc.log_cav_het = cavity_exchangeability_log_bf(lc.a0, lc.t0, lc.a1, lc.t1, false);
         lc.log_cav_mos = cavity_exchangeability_log_bf(lc.a0, lc.t0, lc.a1, lc.t1, true);
 
-        // Strand consistency is enforced continuously by strand-factored Q_strand+/Q_strand- in stats.hpp.
-
-        // Assign phased GT orientation & PS block
         if (best_ps >= 0 && (lc.t0 + lc.t1) >= 2) {
             double f0 = (lc.t0 > 0) ? static_cast<double>(lc.a0) / lc.t0 : 0.0;
             double f1 = (lc.t1 > 0) ? static_cast<double>(lc.a1) / lc.t1 : 0.0;
-            if (f0 > f1 + 0.25 && (lc.a0 >= 1)) {
-                lc.phase = +1; // 1|0
+            if (f0 > f1 + 0.25 && lc.a0 >= 1) {
+                lc.phase = +1;
                 lc.ps_id = best_ps;
-            } else if (f1 > f0 + 0.25 && (lc.a1 >= 1)) {
-                lc.phase = -1; // 0|1
+            } else if (f1 > f0 + 0.25 && lc.a1 >= 1) {
+                lc.phase = -1;
                 lc.ps_id = best_ps;
             }
         }
