@@ -8,6 +8,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <unordered_set>
 #include "channel.hpp"
 #include "stats.hpp"
 
@@ -644,6 +645,156 @@ inline int32_t read_clean_window_indel_indexed(const bam1_t* b, const CigarIndex
     }
     if (n_mm > 1 || n_indels > 1) return INT32_MIN;
     return net_indel;
+}
+
+
+// =============================================================================
+// Active-Region Local de Bruijn Graph Haplotype Micro-Assembler
+// Assembles candidate local haplotypes across [env_beg, env_end] directly from
+// raw covering + soft-clipped reads (k = 21 with k = 31 cycle fallback).
+// Returns unique normalized non-reference haplotypes (max 4, sorted by min-edge support).
+// =============================================================================
+struct LocalAssembledVariant {
+    int64_t pos0 = 0;
+    std::string ref_s;
+    std::string alt_s;
+    int32_t indel_len = 0;
+    int min_kmer_sup = 0;
+};
+
+inline std::vector<std::string> assemble_local_dbg_haplotypes(
+    const std::string& ref_win,
+    const std::vector<std::string>& read_seqs,
+    int min_kmer_cnt = 2,
+    size_t max_haps = 4
+) {
+    std::vector<std::string> out;
+    if (ref_win.size() < 36 || read_seqs.size() < 3) return out;
+
+    for (size_t k : {size_t(21), size_t(31)}) {
+        if (ref_win.size() < k + 8) continue;
+        std::string src_k = ref_win.substr(0, k);
+        std::string snk_k = ref_win.substr(ref_win.size() - k, k);
+        if (src_k == snk_k) continue;
+
+        std::unordered_map<std::string, int> kcnt;
+        kcnt.reserve(read_seqs.size() * 64);
+        for (const auto& rs : read_seqs) {
+            if (rs.size() < k) continue;
+            for (size_t i = 0; i + k <= rs.size(); ++i) {
+                bool ok = true;
+                for (size_t j = 0; j < k; ++j) {
+                    char c = rs[i + j];
+                    if (c != 'A' && c != 'C' && c != 'G' && c != 'T') { ok = false; break; }
+                }
+                if (ok) kcnt[rs.substr(i, k)]++;
+            }
+        }
+        // Always allow reference anchor k-mers to connect into assembled variant bubbles
+        for (size_t i = 0; i + k <= ref_win.size(); ++i) {
+            auto& c = kcnt[ref_win.substr(i, k)];
+            if (c < min_kmer_cnt) c = min_kmer_cnt;
+        }
+
+        // Bounded DFS from src_k to snk_k with cycle detection & max length ref_win + 60
+        size_t max_len = ref_win.size() + 60;
+        static constexpr char BASES[4] = {'A', 'C', 'G', 'T'};
+        struct PathCand { std::string seq; int min_sup; };
+        std::vector<PathCand> paths;
+        std::unordered_set<std::string> visited;
+        visited.reserve(512);
+        std::string cur = src_k;
+        bool hit_cycle = false;
+        size_t dfs_steps = 0;
+        constexpr size_t MAX_DFS_STEPS = 4000;
+
+        auto dfs = [&](auto&& self, int cur_min_sup) -> void {
+            if (++dfs_steps > MAX_DFS_STEPS || paths.size() >= max_haps * 3) return;
+            if (cur.size() >= k && cur.compare(cur.size() - k, k, snk_k) == 0) {
+                if (cur != ref_win && cur_min_sup >= min_kmer_cnt) {
+                    paths.push_back({cur, cur_min_sup});
+                }
+                return;
+            }
+            if (cur.size() >= max_len) return;
+            std::string suf = cur.substr(cur.size() - (k - 1), k - 1);
+            // Collect outgoing edges sorted by support descending
+            std::array<std::pair<int, char>, 4> edges{};
+            int n_e = 0;
+            for (int b = 0; b < 4; ++b) {
+                std::string nk = suf + BASES[b];
+                auto it = kcnt.find(nk);
+                if (it != kcnt.end() && it->second >= min_kmer_cnt) {
+                    edges[n_e++] = {it->second, BASES[b]};
+                }
+            }
+            for (int a = 0; a < n_e; ++a) for (int b = a + 1; b < n_e; ++b) if (edges[b].first > edges[a].first) std::swap(edges[a], edges[b]);
+            for (int e = 0; e < n_e; ++e) {
+                std::string nk = suf + edges[e].second;
+                if (visited.count(nk)) { hit_cycle = true; continue; }
+                visited.insert(nk);
+                cur.push_back(edges[e].second);
+                self(self, std::min(cur_min_sup, edges[e].first));
+                cur.pop_back();
+                visited.erase(nk);
+            }
+        };
+        visited.insert(src_k);
+        dfs(dfs, 1000000);
+
+        if (!paths.empty()) {
+            std::sort(paths.begin(), paths.end(), [](const PathCand& a, const PathCand& b) {
+                if (a.min_sup != b.min_sup) return a.min_sup > b.min_sup;
+                return a.seq < b.seq;
+            });
+            for (const auto& pc : paths) {
+                if (std::find(out.begin(), out.end(), pc.seq) == out.end()) {
+                    out.push_back(pc.seq);
+                    if (out.size() >= max_haps) break;
+                }
+            }
+            break; // Found clean simple haplotype path(s) at current k
+        }
+        if (!hit_cycle) break;
+    }
+    return out;
+}
+
+inline bool extract_single_indel_from_hap(
+    const std::string& ref_win,
+    const std::string& hap_seq,
+    int64_t env_beg,
+    const std::string& chrom_ref,
+    int64_t win_beg,
+    LocalAssembledVariant& out_v
+) {
+    if (hap_seq == ref_win || ref_win.size() < 10 || hap_seq.size() < 10) return false;
+    int32_t dl = static_cast<int32_t>(hap_seq.size()) - static_cast<int32_t>(ref_win.size());
+    if (dl == 0 || std::abs(dl) >= 50) return false;
+
+    size_t lcp = 0;
+    size_t min_l = std::min(ref_win.size(), hap_seq.size());
+    while (lcp < min_l && ref_win[lcp] == hap_seq[lcp]) ++lcp;
+    size_t lcs = 0;
+    while (lcs + lcp < min_l && ref_win[ref_win.size() - 1 - lcs] == hap_seq[hap_seq.size() - 1 - lcs]) ++lcs;
+
+    // Require a clean single localized indel (anchor at lcp - 1)
+    if (lcp == 0 || lcs == 0) return false;
+    size_t r_sub = ref_win.size() - lcp - lcs;
+    size_t h_sub = hap_seq.size() - lcp - lcs;
+    // Allow pure indels (one of r_sub, h_sub == 0) or compact complex indels (<= 4 bp substitution flanking)
+    if (std::min(r_sub, h_sub) > 4) return false;
+
+    int64_t p0 = env_beg + static_cast<int64_t>(lcp) - 1;
+    std::string ra = ref_win.substr(lcp - 1, r_sub + 1);
+    std::string aa = hap_seq.substr(lcp - 1, h_sub + 1);
+    left_normalize_allele(chrom_ref, win_beg, p0, ra, aa);
+    if (ra == aa || std::abs(static_cast<int>(aa.size()) - static_cast<int>(ra.size())) >= 50) return false;
+    out_v.pos0 = p0;
+    out_v.ref_s = std::move(ra);
+    out_v.alt_s = std::move(aa);
+    out_v.indel_len = static_cast<int32_t>(out_v.alt_s.size()) - static_cast<int32_t>(out_v.ref_s.size());
+    return (out_v.indel_len != 0);
 }
 
 } // namespace chiasm

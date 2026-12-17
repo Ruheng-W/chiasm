@@ -25,6 +25,7 @@ struct CavityResult {
     // Within-haplotype strand breakdown for haplotype-context artifact checks
     struct LocusCavity {
         int a0 = 0, t0 = 0, a1 = 0, t1 = 0;
+    double a0_w = 0.0, t0_w = 0.0, a1_w = 0.0, t1_w = 0.0;
         int a0_s0 = 0, t0_s0 = 0, a0_s1 = 0, t0_s1 = 0;
         int a1_s0 = 0, t1_s0 = 0, a1_s1 = 0, t1_s1 = 0;
         double log_cav_het = 0.0;
@@ -117,32 +118,31 @@ inline CavityResult run_cavity_bp(
     // 3 Linear-Time Belief Propagation Refinement Sweeps on Anchor Hets
     // Message read->locus and locus->read using exact tanh/atanh factor updates (damped, O(|E|))
     std::vector<double> read_h_logit(n_reads, 0.0); // total log(P(Z_r=H0)/P(Z_r=H1)) from anchor hets
-    for (int sweep = 0; sweep < 3; ++sweep) {
+    for (int sweep = 0; sweep < 15; ++sweep) {
         std::fill(read_h_logit.begin(), read_h_logit.end(), 0.0);
         for (uint32_t e = 0; e < obs.size(); ++e) {
             uint32_t b = obs[e].locus_idx;
             if (!is_anchor_het[b] || ps_block[b] < 0) continue;
-            // If phi[b] > 0 (alt on H0), then llr > 0 pushes read toward H0 (+)
             double contrib = std::clamp(phi[b] * static_cast<double>(obs[e].llr), -6.0, 6.0);
             read_h_logit[obs[e].read_idx] += contrib;
         }
-        // Update anchor locus phi[b] strictly using LEAVE-ONE-LOCUS-OUT cavity read logit!
+        double max_delta = 0.0;
         for (uint32_t b = 0; b < n_loci; ++b) {
             if (!is_anchor_het[b] || ps_block[b] < 0) continue;
-            if (locus_pos[b] + 1 == ps_block[b]) continue; // keep block root fixed
+            if (locus_pos[b] + 1 == ps_block[b]) continue;
             double sum_coup = 0.0;
             for (uint32_t e = 0; e < locus_adj[b].size(); ++e) {
                 uint32_t idx = locus_adj[b][e];
                 uint32_t r = obs[idx].read_idx;
                 double self_c = std::clamp(phi[b] * static_cast<double>(obs[idx].llr), -6.0, 6.0);
                 double cav_logit = read_h_logit[r] - self_c;
-                if (std::abs(cav_logit) < 1.0) continue;
                 sum_coup += std::tanh(0.5 * cav_logit) * std::clamp(static_cast<double>(obs[idx].llr), -4.0, 4.0);
             }
-            if (std::abs(sum_coup) >= 2.0) {
-                phi[b] = std::tanh(0.5 * sum_coup);
-            }
+            double new_phi = std::tanh(0.5 * sum_coup);
+            max_delta = std::max(max_delta, std::abs(new_phi - phi[b]));
+            phi[b] = new_phi;
         }
+        if (sweep >= 1 && max_delta < 1e-3) break;
     }
 
     // Final read posteriors P(Z_r = H0)
@@ -172,28 +172,33 @@ inline CavityResult run_cavity_bp(
                           ? std::clamp(phi[b] * static_cast<double>(o.llr), -6.0, 6.0)
                           : 0.0;
             double cav_logit = read_h_logit[o.read_idx] - self_c;
-            // Require clear cavity confidence from flanking loci (|cav_logit| >= 1.5 => P >= 0.82)
-            if (std::abs(cav_logit) < 1.5) continue;
+            if (std::abs(cav_logit) < 1e-4) continue;
+            double p_h0 = 1.0 / (1.0 + std::exp(-std::clamp(cav_logit, -20.0, 20.0)));
+            double conf = std::abs(2.0 * p_h0 - 1.0);
 
-            if (best_ps < 0) {
-                // Inherit phase block ID from any flanking anchor on this read
+            if (best_ps < 0 && conf >= 0.3) {
                 for (uint32_t e2 : read_adj[o.read_idx]) {
                     uint32_t b2 = obs[e2].locus_idx;
                     if (b2 != b && ps_block[b2] >= 0) { ps_votes[ps_block[b2]]++; break; }
                 }
             }
 
-            bool is_h0 = (cav_logit > 0.0);
-            if (is_h0) {
-                lc.t0++;
-                if (o.is_alt) lc.a0++;
-                if (o.strand == 0) { lc.t0_s0++; if (o.is_alt) lc.a0_s0++; }
-                else               { lc.t0_s1++; if (o.is_alt) lc.a0_s1++; }
-            } else {
-                lc.t1++;
-                if (o.is_alt) lc.a1++;
-                if (o.strand == 0) { lc.t1_s0++; if (o.is_alt) lc.a1_s0++; }
-                else               { lc.t1_s1++; if (o.is_alt) lc.a1_s1++; }
+            lc.t0_w += conf * p_h0;
+            lc.t1_w += conf * (1.0 - p_h0);
+            if (o.is_alt) {
+                lc.a0_w += conf * p_h0;
+                lc.a1_w += conf * (1.0 - p_h0);
+            }
+            if (conf >= 0.64) {
+                if (p_h0 >= 0.5) {
+                    lc.t0++; if (o.is_alt) lc.a0++;
+                    if (o.strand == 0) { lc.t0_s0++; if (o.is_alt) lc.a0_s0++; }
+                    else               { lc.t0_s1++; if (o.is_alt) lc.a0_s1++; }
+                } else {
+                    lc.t1++; if (o.is_alt) lc.a1++;
+                    if (o.strand == 0) { lc.t1_s0++; if (o.is_alt) lc.a1_s0++; }
+                    else               { lc.t1_s1++; if (o.is_alt) lc.a1_s1++; }
+                }
             }
         }
 
@@ -208,20 +213,7 @@ inline CavityResult run_cavity_bp(
         lc.log_cav_het = cavity_exchangeability_log_bf(lc.a0, lc.t0, lc.a1, lc.t1, false);
         lc.log_cav_mos = cavity_exchangeability_log_bf(lc.a0, lc.t0, lc.a1, lc.t1, true);
 
-        // Within-haplotype cross-strand consistency check
-        // Kills Flanking-SNP / Allele-Specific Methylation fake cis-mosaics!
-        int dom_a_s0 = (lc.a0 >= lc.a1) ? lc.a0_s0 : lc.a1_s0;
-        int dom_t_s0 = (lc.a0 >= lc.a1) ? lc.t0_s0 : lc.t1_s0;
-        int dom_a_s1 = (lc.a0 >= lc.a1) ? lc.a0_s1 : lc.a1_s1;
-        int dom_t_s1 = (lc.a0 >= lc.a1) ? lc.t0_s1 : lc.t1_s1;
-        if (dom_t_s0 >= 4 && dom_t_s1 >= 4 && (dom_a_s0 + dom_a_s1) >= 4) {
-            // If all alt reads on the dominant haplotype come from ONLY ONE strand -> motif/methylation error!
-            if ((dom_a_s0 >= 4 && dom_a_s1 == 0) || (dom_a_s1 >= 4 && dom_a_s0 == 0)) {
-                lc.within_hap_strand_ok = false;
-                lc.log_cav_mos = std::min(0.0, lc.log_cav_mos);
-                lc.log_cav_het = std::min(0.0, lc.log_cav_het);
-            }
-        }
+        // Strand consistency is enforced continuously by strand-factored Q_strand+/Q_strand- in stats.hpp.
 
         // Assign phased GT orientation & PS block
         if (best_ps >= 0 && (lc.t0 + lc.t1) >= 2) {

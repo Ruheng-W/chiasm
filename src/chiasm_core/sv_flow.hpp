@@ -91,7 +91,7 @@ inline int32_t debias_pe_del_len(double obs_mean_span, double mu, double sd, dou
 }
 
 // Compute exact base-level interior-to-flank depth ratio for a deletion [pos0, end0) (works down to 50 bp!)
-inline double base_level_del_depth_ratio(const std::vector<uint16_t>& total_dp, int64_t chunk_beg,
+inline double base_level_del_depth_ratio(const std::vector<uint32_t>& total_dp, int64_t chunk_beg,
                                          int64_t pos0, int64_t end0) {
     int64_t N = static_cast<int64_t>(total_dp.size());
     int64_t i0 = std::max<int64_t>(0, pos0 - chunk_beg + 8);
@@ -271,7 +271,7 @@ inline void extract_sa_sv_signatures(
             int64_t ilen = inv_end - inv_beg;
             int64_t flank_gap = (A.rev == 0) ? (C.rpos - A.rend) : (A.rpos - C.rend);
             uint8_t mq = std::max(A.mq, C.mq);
-            if (ilen >= 50 && ilen <= 200000 && mq >= 10) {
+            if (ilen >= 50 && ilen <= 50000000 && mq >= 10) {
                 if (std::abs(flank_gap) < static_cast<int64_t>(0.35 * ilen)) {
                     // Flanks meet with ~0 reference gap => inverted-duplication INSERTION, not an in-place inversion!
                     int64_t ins_p = (A.rev == 0) ? A.rend : C.rend;
@@ -312,7 +312,7 @@ inline void extract_sa_sv_signatures(
             if (lenB < lenA / 2 && lenB >= 50) { inv_beg = B.rpos; inv_end = B.rend; }
             else if (lenA < lenB / 2 && lenA >= 50) { inv_beg = A.rpos; inv_end = A.rend; }
             int64_t ilen = inv_end - inv_beg;
-            if (ilen >= 50 && ilen <= 200000 && inv_beg >= chunk_beg && inv_beg < chunk_end) {
+            if (ilen >= 50 && ilen <= 50000000 && inv_beg >= chunk_beg && inv_beg < chunk_end) {
                 out_sigs.push_back({SvType::INV, inv_beg, inv_end, static_cast<int32_t>(ilen),
                                     read_id, A.rev, min_mq, 1, 0.5f, ""});
             }
@@ -321,18 +321,18 @@ inline void extract_sa_sv_signatures(
             int64_t r_gap = (A.rev == 0) ? (B.rpos - A.rend) : (A.rpos - B.rend);
             int64_t net_diff = r_gap - q_gap;
 
-            if (r_gap >= 50 && net_diff >= 50 && net_diff <= 200000) {
+            if (r_gap >= 50 && net_diff >= 50 && net_diff <= 50000000) {
                 int64_t d_beg = (A.rev == 0) ? A.rend : B.rend;
                 int64_t d_end = d_beg + net_diff;
                 if (d_beg >= chunk_beg && d_beg < chunk_end) {
                     out_sigs.push_back({SvType::DEL, d_beg, d_end, -static_cast<int32_t>(net_diff),
                                         read_id, A.rev, min_mq, 1, 0.5f, ""});
                 }
-            } else if (r_gap <= -50 && std::abs(r_gap) <= 200000 && std::abs(q_gap) < std::max<int64_t>(200, std::abs(r_gap) / 2)) {
+            } else if (r_gap <= -50 && std::abs(r_gap) <= 50000000 && std::abs(q_gap) < std::max<int64_t>(200, std::abs(r_gap) / 2)) {
                 int64_t dup_beg = (A.rev == 0) ? B.rpos : A.rpos;
                 int64_t dup_end = (A.rev == 0) ? A.rend : B.rend;
                 int64_t dlen = dup_end - dup_beg;
-                if (dlen >= 50 && dlen <= 200000 && dup_beg >= chunk_beg && dup_beg < chunk_end) {
+                if (dlen >= 50 && dlen <= 50000000 && dup_beg >= chunk_beg && dup_beg < chunk_end) {
                     out_sigs.push_back({SvType::DUP, dup_beg, dup_end, static_cast<int32_t>(dlen),
                                         read_id, A.rev, min_mq, 1, 0.5f, ""});
                 }
@@ -361,7 +361,7 @@ inline std::vector<SvCall> call_structural_variants(
     const std::string& chrom_ref,
     int64_t chunk_beg,
     int64_t chrom_len,
-    const std::vector<uint16_t>& total_dp,
+    const std::vector<uint32_t>& total_dp,
     const std::vector<int>& bin_starts,
     const std::vector<float>& read_p_h0,
     const std::vector<int64_t>& read_ps_id,
@@ -463,7 +463,9 @@ inline std::vector<SvCall> call_structural_variants(
             }
             sum_mq += s.mapq;
         }
-        int n_pe_sig = sup - (s0_sup + s1_sup);
+        int bp_s0 = s0_sup, bp_s1 = s1_sup;
+        int n_bp_sig = bp_s0 + bp_s1;
+        int n_pe_sig = sup - n_bp_sig;
         if (n_pe_sig > 0) { s0_sup += n_pe_sig / 2; s1_sup += (n_pe_sig - n_pe_sig / 2); }
         bool pe_only = poss.empty();
         if (pe_only) {
@@ -509,15 +511,13 @@ inline std::vector<SvCall> call_structural_variants(
         int n0 = std::max(s0_sup, n_eff / 2);
         int n1 = std::max(s1_sup, n_eff - (n_eff / 2));
 
-        double e_sv_bp = std::clamp(cm.eps_chim * 0.05, 5e-5, 0.015);
+        double mean_mq_sv = sum_mq / std::max(1, sup);
+        double e_mq_sv = std::pow(10.0, -0.1 * std::clamp(mean_mq_sv, 0.0, 60.0));
+        double e_sv_bp = std::clamp(cm.eps_chim * 0.05 + 0.1 * e_mq_sv, 5e-5, 0.05);
         double kappa_sv_bp = std::clamp(500.0 / (1.0 + 30.0 * cm.total_err_rate), 120.0, 500.0);
-        // Discordant paired-end insert-tail clusters with zero direct breakpoint evidence (pe_only)
-        // use the physical paired-end tail null rate (e_pe = 0.015, kappa_pe = 35.0); clusters with
-        // direct CIGAR/split-read breakpoints retain (e_sv_bp, kappa_sv_bp), keeping scores monotone
-        // in supporting evidence!
-        bool strictly_pe_only = (n_pe_sig == sup);
-        double e_sv = strictly_pe_only ? std::max(e_sv_bp, 0.015) : e_sv_bp;
-        double kappa_sv = strictly_pe_only ? std::min(kappa_sv_bp, 35.0) : kappa_sv_bp;
+        double e_sv_pe = std::clamp(cm.eps_pe_tail + 0.1 * e_mq_sv, 0.008, 0.12);
+        double kappa_sv_pe = std::clamp(cm.kappa_pe_tail, 15.0, 120.0);
+        bool strictly_pe_only = (n_bp_sig == 0 && n_pe_sig > 0);
 
         // Unified TWO-SIDED Disjoint Flank Depth Coupling (continuous across short base-level & long bin-level scales)
         double depth_lr_het = 0.0, depth_lr_hom = 0.0, depth_ratio = 1.0;
@@ -548,14 +548,29 @@ inline std::vector<SvCall> call_structural_variants(
             sv_cav.a1 = h1_sup; sv_cav.t1 = std::max(h1_sup, n_eff - n_eff / 2);
             sv_cav.log_cav_het = cavity_exchangeability_log_bf(sv_cav.a0, sv_cav.t0, sv_cav.a1, sv_cav.t1, false);
         }
-        AlleleScore sc = score_biallelic_locus(
-            s0_sup, n0, s1_sup, n1,
-            e_sv, kappa_sv, e_sv, kappa_sv,
-            cm.log_pi_art_ratio,
-            0.0,
-            (sum_mq / sup < 10.0) ? -8.0 : 0.0,
-            sv_cav, alt_err_hom, false, 0.02
-        );
+        // Independent per-channel evidence scoring: strictly monotone in both BP and PE support!
+        int pe_s0 = (n_bp_sig == 0) ? s0_sup : (n_pe_sig / 2);
+        int pe_s1 = (n_bp_sig == 0) ? s1_sup : (n_pe_sig - pe_s0);
+        AlleleScore sc_bp = (n_bp_sig > 0) ? score_biallelic_locus(
+            bp_s0, n0, bp_s1, n1, e_sv_bp, kappa_sv_bp, e_sv_bp, kappa_sv_bp,
+            cm.log_pi_art_ratio, 0.0, 0.0, sv_cav, alt_err_hom, false, 0.02, false, cm.k_het_emp, cm.k_hom_emp
+        ) : AlleleScore{};
+        AlleleScore sc_pe = (n_pe_sig > 0) ? score_biallelic_locus(
+            pe_s0, n0, pe_s1, n1, e_sv_pe, kappa_sv_pe, e_sv_pe, kappa_sv_pe,
+            cm.log_pi_art_ratio, 0.0, 0.0, (n_bp_sig == 0 ? sv_cav : CavityCounts{}), alt_err_hom, false, 0.02, false, kappa_sv_pe, kappa_sv_pe
+        ) : AlleleScore{};
+        AlleleScore sc = (n_bp_sig > 0 && (n_pe_sig == 0 || sc_bp.log_bf_net >= sc_pe.log_bf_net)) ? sc_bp : sc_pe;
+        double bf_bp = (n_bp_sig > 0) ? sc_bp.log_bf_net : 0.0;
+        double bf_pe = (n_pe_sig > 0) ? sc_pe.log_bf_net : 0.0;
+        if (bf_bp > 0.0 || bf_pe > 0.0) {
+            sc.log_bf_net = std::max(0.0, bf_bp) + std::max(0.0, bf_pe);
+            if (n_bp_sig > 0 && n_pe_sig > 0) {
+                sc.ll_01 = sc.ll_00 + std::max(0.0, sc_bp.ll_01 - sc_bp.ll_00) + std::max(0.0, sc_pe.ll_01 - sc_pe.ll_00);
+                sc.ll_11 = sc.ll_00 + std::max(0.0, sc_bp.ll_11 - sc_bp.ll_00) + std::max(0.0, sc_pe.ll_11 - sc_pe.ll_00);
+            }
+        } else {
+            sc.log_bf_net = std::max(n_bp_sig > 0 ? bf_bp : -1e9, n_pe_sig > 0 ? bf_pe : -1e9);
+        }
 
         // Exact two-sided re-marginalization with Kirchhoff depth evidence!
         double ll_01_tot = sc.ll_01 + depth_lr_het;

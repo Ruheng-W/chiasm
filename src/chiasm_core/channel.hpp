@@ -187,9 +187,34 @@ struct ChannelModel {
     double ins_sd = 100.0;
     double ins_p995 = 900.0;
     double median_depth = 30.0;
-    double mean_depth = 30.0;
     double phi_depth = 0.05;
     int depth_bin_size = 500;
+    // Sample-fitted genotype dispersions, discordant-PE tail null, indel hom-bleed,
+    // auto-inferred per-contig ploidy, and RNA-seq splice detection
+    double k_het_emp = 45.0;
+    double k_hom_emp = 35.0;
+    double e_hom_ind_emp = 0.03;
+    double het_bias_ind_emp = 0.015;
+    double eps_pe_tail = 0.015;
+    double kappa_pe_tail = 35.0;
+    double frac_spliced_reads = 0.0;
+    std::unordered_map<std::string, int> contig_ploidy;
+
+    inline int ploidy_for(const std::string& chrom) const {
+        auto it = contig_ploidy.find(chrom);
+        return (it != contig_ploidy.end()) ? it->second : 2;
+    }
+
+    // Unified indel hom-alt error & read-truncation het-bias helpers (shared by single-sample caller & trio!)
+    inline double indel_hom_err(double e0, double e1, double slip, int signed_len) const {
+        double geom_trunc = std::clamp(std::abs(signed_len) / std::max(100.0, mean_rlen), 0.0, 0.15);
+        return std::clamp(e_hom_ind_emp + 0.65 * (e0 + e1) + 0.35 * slip + geom_trunc, 0.025, 0.28);
+    }
+
+    inline double indel_het_bias(int signed_len) const {
+        double geom_trunc = std::clamp(std::abs(signed_len) / std::max(100.0, mean_rlen), 0.0, 0.15);
+        return std::clamp(het_bias_ind_emp + 0.40 * geom_trunc, 0.01, 0.06);
+    }
 
     std::array<std::array<double, MAX_BQ>, 2> e_sub_bq{};
     std::array<double, 2> e_sub_mean = {0.002, 0.002};
@@ -309,7 +334,8 @@ inline double estimate_bb_kappa(const std::vector<std::pair<int, int>>& kn, doub
     double mu = std::clamp(default_mu, 1e-4, 0.25);
     double pi_null = 0.95;
     std::vector<double> resp(kn.size(), 1.0);
-    for (int it = 0; it < 6; ++it) {
+    for (int it = 0; it < 20; ++it) {
+        double prev_mu_em = mu, prev_pi_em = pi_null;
         // Smoothly vanish the 0.50 het competitor as null error mu approaches 0.25 so high-slippage
         // hom-ref repeats are never mistaken for 0/1 hets, while low-error polymorphic repeats separate cleanly!
         double w_het_comp = std::clamp(1.0 - 4.0 * mu, 0.0, 1.0);
@@ -339,6 +365,7 @@ inline double estimate_bb_kappa(const std::vector<std::pair<int, int>>& kn, doub
         if (den > 0) mu = std::clamp(num / den, 1e-5, 0.40);
         double pi_floor = 0.80 + 0.18 * (1.0 - w_het_comp);
         pi_null = std::clamp(rsum / kn.size(), pi_floor, 0.9999);
+        if (it >= 2 && std::abs(mu - prev_mu_em) < 1e-5 && std::abs(pi_null - prev_pi_em) < 1e-4) break;
     }
     out_mu = mu;
 
@@ -360,6 +387,27 @@ inline double estimate_bb_kappa(const std::vector<std::pair<int, int>>& kn, doub
     double rho = std::clamp(excess / denom_var, 1e-4, 0.30);
     double kappa = (1.0 - rho) / rho;
     return std::clamp(kappa, 8.0, 5000.0);
+}
+
+
+// Exact Beta-Binomial method-of-moments dispersion around expected mean mu (for sample-fitted k_het / k_hom)
+inline double estimate_bb_dispersion_at_mu(const std::vector<std::pair<int, int>>& kn, double mu, double default_k, double k_lo, double k_hi) {
+    if (kn.size() < 15) return default_k;
+    mu = std::clamp(mu, 1e-3, 1.0 - 1e-3);
+    double num = 0.0, den = 0.0;
+    for (const auto& [k, n] : kn) {
+        if (n < 10) continue;
+        double p = static_cast<double>(k) / n;
+        double var_obs = (p - mu) * (p - mu);
+        double var_bin = mu * (1.0 - mu) / n;
+        double w = static_cast<double>(n);
+        num += w * (var_obs - var_bin);
+        den += w * (mu * (1.0 - mu) * static_cast<double>(n - 1) / n);
+    }
+    if (den <= 1e-12) return default_k;
+    double rho = std::clamp(num / den, 1e-4, 0.25);
+    if (rho <= 1e-4) return k_hi;
+    return std::clamp((1.0 - rho) / rho, k_lo, k_hi);
 }
 
 inline ChannelModel calibrate_channel(const std::string& bam_path,
@@ -407,25 +455,180 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
             }
         }
     } else {
-        for (int t = 0; t < hdr->n_targets && wins.size() < 16; ++t) {
+        struct CtgInfo { std::string name; int tid; int64_t clen; uint64_t mapped; double cov_dp; };
+        std::vector<CtgInfo> covered_ctgs;
+        int64_t max_ctg_len = 0;
+        for (int t = 0; t < hdr->n_targets; ++t) {
             std::string cname = hdr->target_name[t];
             if (!faidx_has_seq(fai.get(), cname.c_str())) continue;
-            uint64_t mapped = 0, unmapped = 0;
-            int st_rc = hts_idx_get_stat(idx.get(), t, &mapped, &unmapped);
-            if (st_rc == 0 && mapped == 0 && unmapped > 0) continue;
             int64_t ref_len = faidx_seq_len(fai.get(), cname.c_str());
             int64_t clen = std::min<int64_t>(hdr->target_len[t], ref_len);
             if (clen <= 0) continue;
-            int nwin = std::min<int>(12, std::max<int>(1, static_cast<int>(clen / 25000)));
-            int64_t wlen = std::min<int64_t>(25000, clen);
-            for (int i = 0; i < nwin && wins.size() < 16; ++i) {
-                int64_t s = (nwin > 1) ? (i * (clen - wlen)) / (nwin - 1) : 0;
-                HtsItrPtr probe(sam_itr_queryi(idx.get(), t, s, s + wlen));
-                Bam1Ptr pb(bam_init1());
-                int pr = probe ? sam_itr_next(fp.get(), probe.get(), pb.get()) : -1;
-                if (pr < -1) throw std::runtime_error("Corrupt or truncated alignment stream during calibration");
-                if (pr >= 0) wins.push_back({cname, t, s, s + wlen});
+            uint64_t mapped = 0, unmapped = 0;
+            int st_rc = hts_idx_get_stat(idx.get(), t, &mapped, &unmapped);
+            if (st_rc == 0 && mapped == 0) {
+                cm.contig_ploidy[cname] = 0;
+                continue;
             }
+            if (st_rc != 0) {
+                HtsItrPtr pr(sam_itr_queryi(idx.get(), t, 0, clen));
+                Bam1Ptr pb(bam_init1());
+                if (!pr || sam_itr_next(fp.get(), pr.get(), pb.get()) < 0) {
+                    cm.contig_ploidy[cname] = 0;
+                    continue;
+                }
+                mapped = 1;
+            }
+            if (clen > max_ctg_len) max_ctg_len = clen;
+            covered_ctgs.push_back({cname, t, clen, mapped, 0.0});
+        }
+
+        // Auto-infer hemizygous contigs jointly from covered-base depth (8 probes) AND absence of diploid ~50% VAF hets
+        if (covered_ctgs.size() >= 3) {
+            auto probe_cov_depth = [&](int tid, int64_t clen) -> double {
+                std::vector<double> win_dps;
+                Bam1Ptr pb(bam_init1());
+                for (int pi = 0; pi < 8; ++pi) {
+                    double fr = 0.10 + 0.80 * (static_cast<double>(pi) / 7.0);
+                    int64_t wlen = std::min<int64_t>(4000, clen);
+                    int64_t s = std::clamp<int64_t>(static_cast<int64_t>(fr * clen) - wlen / 2, 0, std::max<int64_t>(0, clen - wlen));
+                    HtsItrPtr it(sam_itr_queryi(idx.get(), tid, s, s + wlen));
+                    int64_t aligned_bp = 0, min_p = s + wlen, max_p = s;
+                    int pr = 0, n_r = 0;
+                    while (it && (pr = sam_itr_next(fp.get(), it.get(), pb.get())) >= 0) {
+                        if ((pb->core.flag & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FDUP | BAM_FQCFAIL)) || pb->core.qual < 20) continue;
+                        int64_t rb = std::max(s, static_cast<int64_t>(pb->core.pos));
+                        int64_t re = std::min(s + wlen, static_cast<int64_t>(bam_endpos(pb.get())));
+                        if (re > rb) { aligned_bp += (re - rb); min_p = std::min(min_p, rb); max_p = std::max(max_p, re); ++n_r; }
+                        if (n_r >= 1000) break;
+                    }
+                    if (n_r >= 4 && max_p > min_p) {
+                        win_dps.push_back(static_cast<double>(aligned_bp) / static_cast<double>(max_p - min_p));
+                    }
+                }
+                if (win_dps.empty()) {
+                    HtsItrPtr it0(sam_itr_queryi(idx.get(), tid, 0, clen));
+                    int64_t first_p = -1;
+                    while (it0 && sam_itr_next(fp.get(), it0.get(), pb.get()) >= 0) {
+                        if (!(pb->core.flag & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FDUP | BAM_FQCFAIL)) && pb->core.qual >= 20) {
+                            first_p = pb->core.pos; break;
+                        }
+                    }
+                    if (first_p >= 0) {
+                        int64_t wlen = std::min<int64_t>(4000, clen - first_p);
+                        HtsItrPtr it1(sam_itr_queryi(idx.get(), tid, first_p, first_p + wlen));
+                        int64_t aligned_bp = 0, min_p = first_p + wlen, max_p = first_p;
+                        int n_r = 0;
+                        while (it1 && sam_itr_next(fp.get(), it1.get(), pb.get()) >= 0) {
+                            if ((pb->core.flag & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FDUP | BAM_FQCFAIL)) || pb->core.qual < 20) continue;
+                            int64_t rb = std::max(first_p, static_cast<int64_t>(pb->core.pos));
+                            int64_t re = std::min(first_p + wlen, static_cast<int64_t>(bam_endpos(pb.get())));
+                            if (re > rb) { aligned_bp += (re - rb); min_p = std::min(min_p, rb); max_p = std::max(max_p, re); ++n_r; }
+                            if (n_r >= 1000) break;
+                        }
+                        if (n_r >= 4 && max_p > min_p) win_dps.push_back(static_cast<double>(aligned_bp) / static_cast<double>(max_p - min_p));
+                    }
+                }
+                if (win_dps.empty()) return 0.0;
+                std::sort(win_dps.begin(), win_dps.end());
+                return win_dps[win_dps.size() / 2];
+            };
+
+            // Quick heterozygosity check on low-depth candidate contigs: a diploid contig with uneven depth
+            // still carries balanced ~50% VAF hets, whereas a true hemizygous contig (male chrX/chrY) does not.
+            auto has_diploid_het_signal = [&](const CtgInfo& ci) -> bool {
+                int n_het = 0, n_hom = 0;
+                Bam1Ptr pb(bam_init1());
+                for (int pi = 0; pi < 4; ++pi) {
+                    int64_t wlen = std::min<int64_t>(8000, ci.clen);
+                    int64_t s = std::clamp<int64_t>(static_cast<int64_t>((0.15 + 0.22 * pi) * ci.clen), 0, std::max<int64_t>(0, ci.clen - wlen));
+                    int fl = 0;
+                    char* rs = faidx_fetch_seq(fai.get(), ci.name.c_str(), s, s + wlen - 1, &fl);
+                    if (!rs || fl < 100) { free(rs); continue; }
+                    std::string rbuf(rs, fl); free(rs);
+                    std::vector<uint16_t> dp_v(fl, 0), mm_v(fl, 0);
+                    HtsItrPtr it(sam_itr_queryi(idx.get(), ci.tid, s, s + fl));
+                    int n_r = 0;
+                    while (it && sam_itr_next(fp.get(), it.get(), pb.get()) >= 0) {
+                        if ((pb->core.flag & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FDUP | BAM_FQCFAIL)) || pb->core.qual < 20) continue;
+                        uint32_t* cg = bam_get_cigar(pb.get());
+                        uint8_t* sq = bam_get_seq(pb.get());
+                        int64_t rp = pb->core.pos; int qp = 0;
+                        for (uint32_t k = 0; k < pb->core.n_cigar; ++k) {
+                            int op = bam_cigar_op(cg[k]), ol = bam_cigar_oplen(cg[k]);
+                            if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF) {
+                                int64_t b0 = std::max(rp, s), e0 = std::min(rp + ol, s + fl);
+                                for (int64_t p = b0; p < e0; ++p) {
+                                    int qb = bam_base2idx(bam_seqi(sq, qp + (int)(p - rp)));
+                                    int rb = base2idx(rbuf[(size_t)(p - s)]);
+                                    if (qb >= 0 && rb >= 0 && dp_v[(size_t)(p - s)] < 60000) {
+                                        dp_v[(size_t)(p - s)]++;
+                                        if (qb != rb) mm_v[(size_t)(p - s)]++;
+                                    }
+                                }
+                                rp += ol; qp += ol;
+                            } else if (op == BAM_CINS || op == BAM_CSOFT_CLIP) qp += ol;
+                            else if (op == BAM_CDEL || op == BAM_CREF_SKIP) rp += ol;
+                        }
+                        if (++n_r >= 2000) break;
+                    }
+                    for (int i = 0; i < fl; ++i) {
+                        if (dp_v[i] >= 12) {
+                            double af = static_cast<double>(mm_v[i]) / dp_v[i];
+                            if (af >= 0.30 && af <= 0.70) ++n_het;
+                            else if (af >= 0.85) ++n_hom;
+                        }
+                    }
+                }
+                return (n_het >= 4 && (n_het * 4 >= (n_het + n_hom)));
+            };
+
+            std::vector<double> auto_dps;
+            for (auto& ci : covered_ctgs) {
+                ci.cov_dp = probe_cov_depth(ci.tid, ci.clen);
+                if (ci.cov_dp > 1.0 && ci.clen >= std::max<int64_t>(10000, max_ctg_len / 5)) {
+                    auto_dps.push_back(ci.cov_dp);
+                }
+            }
+            if (auto_dps.size() >= 3) {
+                std::sort(auto_dps.begin(), auto_dps.end());
+                double med_dp = auto_dps[auto_dps.size() / 2];
+                if (med_dp >= 4.0) {
+                    for (const auto& ci : covered_ctgs) {
+                        if (ci.cov_dp <= 0.0) cm.contig_ploidy[ci.name] = 0;
+                        else {
+                            double rel = ci.cov_dp / med_dp;
+                            bool cand_hap = (rel > 0.05 && rel < 0.72);
+                            cm.contig_ploidy[ci.name] = (cand_hap && !has_diploid_het_signal(ci)) ? 1 : 2;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Interior stratified window allocation across covered contigs (full 16 windows on single-contig BAMs too)
+        size_t n_cov = covered_ctgs.size();
+        for (size_t k = 0; k < 16 && n_cov > 0; ++k) {
+            const auto& ci = covered_ctgs[(k * n_cov) / 16];
+            int64_t wlen = std::min<int64_t>(25000, ci.clen);
+            double frac = (n_cov <= 2) ? (0.05 + 0.90 * ((static_cast<double>(k) + 0.5) / 16.0))
+                                       : (0.15 + 0.70 * (static_cast<double>((k % 4) + 0.5) / 4.0));
+            int64_t s = (ci.clen > wlen) ? std::clamp<int64_t>(static_cast<int64_t>(frac * ci.clen) - wlen / 2, 0, ci.clen - wlen) : 0;
+            bool overlaps = false;
+            for (const auto& w0 : wins) {
+                if (w0.tid == ci.tid && s < w0.end && s + wlen > w0.beg) { overlaps = true; break; }
+            }
+            if (overlaps) continue;
+            HtsItrPtr probe(sam_itr_queryi(idx.get(), ci.tid, s, s + wlen));
+            Bam1Ptr pb(bam_init1());
+            int n_good = 0, pr = 0;
+            while (probe && (pr = sam_itr_next(fp.get(), probe.get(), pb.get())) >= 0) {
+                if (!(pb->core.flag & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FDUP | BAM_FQCFAIL)) && pb->core.qual >= 20) {
+                    if (++n_good >= 4) break;
+                }
+            }
+            if (pr < -1) throw std::runtime_error("Corrupt or truncated alignment stream during calibration");
+            if (n_good >= 4) wins.push_back({ci.name, ci.tid, s, s + wlen});
         }
         if (wins.size() < 4) {
             // Sparse/regional/targeted BAM: scan actual primary mapped reads to place calibration windows where data lives!
@@ -481,9 +684,15 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
     std::array<std::array<std::vector<std::pair<int,int>>, ChannelModel::N_HPB>, 2> del_kn, ins_kn;
     std::array<std::array<std::array<std::vector<std::pair<int, int>>, 4>, ChannelModel::N_HPB>, 2> del_kn_b, ins_kn_b;
     std::array<std::array<std::array<double, 7>, ChannelModel::N_HPB>, 2> rl_counts{};
+    struct SiteRL { int k_ind; int n_ind; std::array<int, 7> cnt; };
+    std::array<std::array<std::vector<SiteRL>, ChannelModel::N_HPB>, 2> site_rls;
     std::array<double, 2> tot_sub_mm = {0, 0}, tot_ins = {0, 0}, tot_del = {0, 0}, tot_bases = {0, 0};
     int64_t n_highdp_bio = 0, n_highdp_str_art = 0;
     std::vector<double> hom_bleeds;
+    std::vector<std::pair<int, int>> het_kn, hom_kn;
+    std::vector<double> hom_ind_bleeds;
+    std::vector<double> ins_sizes_wide;
+    int64_t n_spliced = 0;
 
     Bam1Ptr b(bam_init1());
     for (const auto& w : wins) {
@@ -517,14 +726,21 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
             if ((flg & BAM_FPROPER_PAIR) && b->core.isize > 0 && b->core.isize < 5000 && ins_sizes.size() < 100000) {
                 ins_sizes.push_back(b->core.isize);
             }
+            if ((flg & BAM_FPAIRED) && !(flg & BAM_FMUNMAP) && b->core.tid == b->core.mtid &&
+                b->core.isize > 0 && b->core.isize < 50000 && ins_sizes_wide.size() < 100000) {
+                ins_sizes_wide.push_back(b->core.isize);
+            }
             uint32_t* cigar = bam_get_cigar(b.get());
             int n_cig = b->core.n_cigar;
             int max_clip = 0;
+            bool read_has_splice = false;
             for (int k = 0; k < n_cig; ++k) {
                 int op = bam_cigar_op(cigar[k]);
                 int ol = bam_cigar_oplen(cigar[k]);
                 if (op == BAM_CSOFT_CLIP || op == BAM_CHARD_CLIP) max_clip = std::max(max_clip, ol);
+                if (op == BAM_CREF_SKIP && ol >= 20) read_has_splice = true;
             }
+            if (read_has_splice) ++n_spliced;
             if (max_clip >= 20 || bam_aux_get(b.get(), "SA") != nullptr) ++n_chim;
             if (b->core.pos >= w.beg && b->core.pos < w_end_eff) {
                 starts_500[(b->core.pos - w.beg) / 500]++;
@@ -607,6 +823,7 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                 } else if (op == BAM_CSOFT_CLIP) {
                     qpos += ol;
                 } else if (op == BAM_CREF_SKIP) {
+                    if (ol >= 20) ++n_spliced;
                     rpos += ol;
                 }
             }
@@ -657,15 +874,20 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                 }
                 // Consistent p_rl numerator & denominator over all non-fixed-alt run anchors
                 // (never trims high-slippage homopolymers < 0.75, avoiding null-tail bias!)
-                bool non_fixed_indel = (static_cast<double>(dl0 + dl1 + in0 + in1) / dp < 0.75);
+                double ind_frac = static_cast<double>(dl0 + dl1 + in0 + in1) / std::max(1, dp);
+                if (dp >= 12 && ind_frac >= 0.75 && hom_ind_bleeds.size() < 2000) hom_ind_bleeds.push_back(1.0 - ind_frac);
+                bool non_fixed_indel = (ind_frac < 0.75);
                 if (non_fixed_indel) {
-                    for (int d = 0; d < 7; ++d) {
-                        if (d == 3) continue;
-                        rl_counts[0][hb][d] += anchor_rl_s0[i][d];
-                        rl_counts[1][hb][d] += anchor_rl_s1[i][d];
+                    if (d0 >= 6 && site_rls[0][hb].size() < 4000) {
+                        std::array<int, 7> c0{};
+                        for (int d = 0; d < 7; ++d) c0[d] = (d == 3) ? std::max(0, d0 - dl0 - in0) : anchor_rl_s0[i][d];
+                        site_rls[0][hb].push_back({dl0 + in0, d0, c0});
                     }
-                    rl_counts[0][hb][3] += std::max(0, d0 - dl0 - in0);
-                    rl_counts[1][hb][3] += std::max(0, d1 - dl1 - in1);
+                    if (d1 >= 6 && site_rls[1][hb].size() < 4000) {
+                        std::array<int, 7> c1{};
+                        for (int d = 0; d < 7; ++d) c1[d] = (d == 3) ? std::max(0, d1 - dl1 - in1) : anchor_rl_s1[i][d];
+                        site_rls[1][hb].push_back({dl1 + in1, d1, c1});
+                    }
                 }
             }
             if (d0 >= 12 && d1 >= 12) {
@@ -675,6 +897,9 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                 else if (d0 >= 16 && d1 >= 16 && hp[i] <= 2 && ((f0 >= 0.35 && f1 < 0.02) || (f1 >= 0.35 && f0 < 0.02))) ++n_highdp_str_art;
                 if (f0 >= 0.72 && f1 >= 0.72 && hom_bleeds.size() < 5000) {
                     hom_bleeds.push_back(1.0 - static_cast<double>(m0 + m1) / dp);
+                    if (hom_kn.size() < 2000) hom_kn.push_back({m0 + m1, dp});
+                } else if (f0 >= 0.25 && f0 <= 0.75 && f1 >= 0.25 && f1 <= 0.75 && het_kn.size() < 2000) {
+                    het_kn.push_back({m0 + m1, dp});
                 }
             }
         }
@@ -754,7 +979,6 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
     if (!depths_all.empty()) {
         std::sort(depths_all.begin(), depths_all.end());
         cm.median_depth = std::max(1.0, static_cast<double>(depths_all[depths_all.size() / 2]));
-        cm.mean_depth = std::accumulate(depths_all.begin(), depths_all.end(), 0.0) / depths_all.size();
     }
     if (!bin_starts.empty()) {
         double m = std::accumulate(bin_starts.begin(), bin_starts.end(), 0.0) / bin_starts.size();
@@ -845,6 +1069,19 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
                 prev_i_b[b4] = cm.e_ins_hp_base[s][hb][b4];
             }
 
+            double mu_tot = std::clamp(cm.e_del_hp[s][hb] + cm.e_ins_hp[s][hb], 1e-4, 0.45);
+            double w_het_rl = std::clamp(1.0 - 4.0 * mu_tot, 0.0, 1.0);
+            for (const auto& srl : site_rls[s][hb]) {
+                int k_r = std::min(srl.k_ind, srl.n_ind), n_r = srl.n_ind;
+                double resp_null = 1.0;
+                if (w_het_rl > 1e-3 && n_r >= 6) {
+                    double ll0 = std::log(0.95) + k_r * std::log(mu_tot) + (n_r - k_r) * std::log(1.0 - mu_tot);
+                    double ll_h = std::log(0.05 * w_het_rl) + n_r * std::log(0.5);
+                    double m = std::max(ll0, ll_h);
+                    resp_null = std::exp(ll0 - m) / (std::exp(ll0 - m) + std::exp(ll_h - m));
+                }
+                for (int d = 0; d < 7; ++d) rl_counts[s][hb][d] += resp_null * static_cast<double>(srl.cnt[d]);
+            }
             double rsum = 0.0;
             for (int d = 0; d < 7; ++d) rsum += rl_counts[s][hb][d] + 0.5;
             for (int d = 0; d < 7; ++d) cm.p_rl[s][hb][d] = (rl_counts[s][hb][d] + 0.5) / rsum;
@@ -862,6 +1099,24 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
         cm.log_pi_art_ratio = std::clamp(std::log(pi_art_rel), -3.5, 0.0);
     }
 
+    cm.frac_spliced_reads = static_cast<double>(n_spliced) / std::max<int64_t>(1, n_reads);
+
+    // Pass-0 self-calibrated discordant paired-end insert-tail rate & dispersion (using wide isize < 50kb!)
+    if (cm.is_paired && ins_sizes_wide.size() >= 200) {
+        double del_th = std::max(cm.ins_p995, cm.ins_mean + 2.5 * cm.ins_sd);
+        size_t n_tail = 0;
+        for (double tl : ins_sizes_wide) if (tl > del_th) ++n_tail;
+        double emp_tail = (static_cast<double>(n_tail) + 2.0) / (static_cast<double>(ins_sizes_wide.size()) + 100.0);
+        cm.eps_pe_tail = std::clamp(std::max(0.015, 1.5 * emp_tail), 0.015, 0.08);
+        cm.kappa_pe_tail = std::clamp(35.0 * (0.015 / cm.eps_pe_tail), 15.0, 80.0);
+    }
+
+    if (hom_ind_bleeds.size() >= 10) {
+        std::sort(hom_ind_bleeds.begin(), hom_ind_bleeds.end());
+        double med_ib = hom_ind_bleeds[hom_ind_bleeds.size() / 2];
+        cm.e_hom_ind_emp = std::clamp(med_ib + 0.015, 0.025, 0.15);
+    }
+
     if (hom_bleeds.size() >= 10) {
         std::sort(hom_bleeds.begin(), hom_bleeds.end());
         double med_b = hom_bleeds[hom_bleeds.size() / 2];
@@ -869,6 +1124,8 @@ inline ChannelModel calibrate_channel(const std::string& bam_path,
     } else {
         cm.e_hom_sub_emp = std::clamp(0.5 * (cm.e_sub_mean[0] + cm.e_sub_mean[1]) + 0.015, 0.015, 0.20);
     }
+    cm.k_het_emp = estimate_bb_dispersion_at_mu(het_kn, 0.5, 45.0, 18.0, 250.0);
+    cm.k_hom_emp = estimate_bb_dispersion_at_mu(hom_kn, 1.0 - cm.e_hom_sub_emp, 35.0, 12.0, 150.0);
     return cm;
 }
 

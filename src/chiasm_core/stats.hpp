@@ -36,6 +36,23 @@ inline double fast_lgamma_int(int n) {
     return (n >= 0 && n <= 1024) ? tbl[n] : std::lgamma(static_cast<double>(n + 1));
 }
 
+
+// Exact continuous Beta-Binomial log-PMF & log-choose for soft posterior-weighted phased read counts
+inline double log_choose_cont(double n, double k) {
+    if (k < 0.0 || k > n) return -1e30;
+    return std::lgamma(n + 1.0) - std::lgamma(k + 1.0) - std::lgamma(n - k + 1.0);
+}
+
+inline double log_betabinom_cont(double k, double n, double alpha, double beta) {
+    if (n <= 1e-9) return 0.0;
+    k = std::clamp(k, 0.0, n);
+    alpha = std::max(alpha, 1e-6);
+    beta = std::max(beta, 1e-6);
+    return log_choose_cont(n, k)
+         + std::lgamma(k + alpha) + std::lgamma(n - k + beta) - std::lgamma(n + alpha + beta)
+         - std::lgamma(alpha) - std::lgamma(beta) + std::lgamma(alpha + beta);
+}
+
 inline double log_betabinom(int k, int n, double alpha, double beta) {
     if (n <= 0) return 0.0;
     k = std::clamp(k, 0, n);
@@ -78,6 +95,7 @@ inline double log_sfbb_null(int k0, int n0, int k1, int n1,
 
 struct CavityCounts {
     int a0 = 0, t0 = 0, a1 = 0, t1 = 0;
+    double a0_w = 0.0, t0_w = 0.0, a1_w = 0.0, t1_w = 0.0;
     double log_cav_het = 0.0;
     double log_cav_mos = 0.0;
     bool within_hap_strand_ok = true;
@@ -128,39 +146,84 @@ inline double cavity_exchangeability_log_bf(int a0, int t0, int a1, int t1, bool
 struct MultiallelicPL {
     std::array<int, 6> pl = {0, 0, 0, 0, 0, 0};
     int gq = 0;
+    int best_gt = 0;
 };
 
-inline MultiallelicPL compute_multiallelic_pl(int n_ref, int n_a1, int n_a2, double e_err, double e_hom, double log_ph_12 = 0.0) {
-    MultiallelicPL out;
-    double e = std::clamp(e_err, 1e-4, 0.15);
-    double eh = std::clamp(std::max(e_hom, 0.03), 0.02, 0.25);
-    int n_tot = n_ref + n_a1 + n_a2;
-    // Exact overdispersed Dirichlet-Multinomial log-likelihood (k_dm = 120, matching biallelic Beta-Binomial!)
-    double k_dm = 120.0;
-    auto ll3_dm = [&](double p0, double p1, double p2) {
+inline MultiallelicPL compute_multiallelic_pl(
+    int n_ref, int n_a1, int n_a2, double e_err, double e_hom,
+    double /*legacy_log_ph_12*/ = 0.0, double k_dm_in = 45.0,
+    int r_h0 = 0, int a1_h0 = 0, int a2_h0 = 0,
+    int r_h1 = 0, int a1_h1 = 0, int a2_h1 = 0
+) {
+    MultiallelicPL res;
+    double e = std::clamp(e_err, 1e-4, 0.25);
+    double eh = std::clamp(std::max(e_hom, 0.03), 0.02, 0.28);
+    double k_dm = std::clamp(k_dm_in, 15.0, 250.0);
+    auto ll3_dm = [&](int c0, int c1, int c2, double p0, double p1, double p2) {
+        double s = p0 + p1 + p2;
+        p0 /= s; p1 /= s; p2 /= s;
         double a0 = std::max(1e-4, p0 * k_dm);
         double a1 = std::max(1e-4, p1 * k_dm);
         double a2 = std::max(1e-4, p2 * k_dm);
-        return std::lgamma(n_ref + a0) + std::lgamma(n_a1 + a1) + std::lgamma(n_a2 + a2)
-             - std::lgamma(n_tot + a0 + a1 + a2)
-             - std::lgamma(a0) - std::lgamma(a1) - std::lgamma(a2) + std::lgamma(a0 + a1 + a2);
+        double as = a0 + a1 + a2;
+        int ntot = c0 + c1 + c2;
+        return std::lgamma(ntot + 1.0) - std::lgamma(c0 + 1.0) - std::lgamma(c1 + 1.0) - std::lgamma(c2 + 1.0)
+             + std::lgamma(as) - std::lgamma(ntot + as)
+             + std::lgamma(c0 + a0) - std::lgamma(a0)
+             + std::lgamma(c1 + a1) - std::lgamma(a1)
+             + std::lgamma(c2 + a2) - std::lgamma(a2);
     };
-    std::array<double, 6> lls = {
-        ll3_dm(1.0 - 2.0 * e,       e,                 e),                 // 0/0
-        ll3_dm(0.5 * (1.0 - e),     0.5 * (1.0 - e),   e),                 // 0/1
-        ll3_dm(eh,                  1.0 - eh - e,      e),                 // 1/1
-        ll3_dm(0.5 * (1.0 - e),     e,                 0.5 * (1.0 - e)),   // 0/2
-        ll3_dm(eh,                  0.5 * (1.0 - eh),  0.5 * (1.0 - eh)) + log_ph_12,  // 1/2
-        ll3_dm(eh,                  e,                 1.0 - eh - e)       // 2/2
-    };
-    double lmax = *std::max_element(lls.begin(), lls.end());
-    for (int i = 0; i < 6; ++i) {
-        out.pl[i] = std::clamp(static_cast<int>(std::llround(-10.0 * (lls[i] - lmax) / std::log(10.0))), 0, 999);
+    int n_ph_h0 = r_h0 + a1_h0 + a2_h0;
+    int n_ph_h1 = r_h1 + a1_h1 + a2_h1;
+    bool use_phased = (n_ph_h0 >= 2 && n_ph_h1 >= 2);
+
+    std::array<double, 6> ll{};
+    if (use_phased) {
+        // Exact phased 3-allele Dirichlet-Multinomial over (H0, H1) + unphased residual reads (zero double-counting!)
+        int u_r  = std::max(0, n_ref - r_h0 - r_h1);
+        int u_a1 = std::max(0, n_a1  - a1_h0 - a1_h1);
+        int u_a2 = std::max(0, n_a2  - a2_h0 - a2_h1);
+        auto hap_ll = [&](int h_idx, int allele) {
+            int cr = (h_idx == 0) ? r_h0 : r_h1;
+            int c1 = (h_idx == 0) ? a1_h0 : a1_h1;
+            int c2 = (h_idx == 0) ? a2_h0 : a2_h1;
+            if (allele == 0) return ll3_dm(cr, c1, c2, 1.0 - 2.0 * e, e, e);
+            if (allele == 1) return ll3_dm(cr, c1, c2, eh, std::max(0.2, 1.0 - eh - e), e);
+            return ll3_dm(cr, c1, c2, eh, e, std::max(0.2, 1.0 - eh - e));
+        };
+        double p11_m = std::max(0.2, 1.0 - eh - e);
+        ll[0] = hap_ll(0, 0) + hap_ll(1, 0) + ll3_dm(u_r, u_a1, u_a2, 1.0 - 2.0 * e, e, e); // 0/0
+        ll[1] = log_sum_exp(hap_ll(0, 0) + hap_ll(1, 1), hap_ll(0, 1) + hap_ll(1, 0)) - std::log(2.0)
+              + ll3_dm(u_r, u_a1, u_a2, 0.5 * (1.0 - e), 0.5 * (1.0 - e), e); // 0/1
+        ll[2] = hap_ll(0, 1) + hap_ll(1, 1) + ll3_dm(u_r, u_a1, u_a2, eh, p11_m, e); // 1/1
+        ll[3] = log_sum_exp(hap_ll(0, 0) + hap_ll(1, 2), hap_ll(0, 2) + hap_ll(1, 0)) - std::log(2.0)
+              + ll3_dm(u_r, u_a1, u_a2, 0.5 * (1.0 - e), e, 0.5 * (1.0 - e)); // 0/2
+        ll[4] = log_sum_exp(hap_ll(0, 1) + hap_ll(1, 2), hap_ll(0, 2) + hap_ll(1, 1)) - std::log(2.0)
+              + ll3_dm(u_r, u_a1, u_a2, eh, 0.5 * (1.0 - eh), 0.5 * (1.0 - eh)); // 1/2
+        ll[5] = hap_ll(0, 2) + hap_ll(1, 2) + ll3_dm(u_r, u_a1, u_a2, eh, e, p11_m); // 2/2
+    } else {
+        double p11_m = std::max(0.2, 1.0 - eh - e);
+        ll = {
+            ll3_dm(n_ref, n_a1, n_a2, 1.0 - 2.0 * e,      e,                 e),                 // 0/0
+            ll3_dm(n_ref, n_a1, n_a2, 0.5 * (1.0 - e),    0.5 * (1.0 - e),   e),                 // 0/1
+            ll3_dm(n_ref, n_a1, n_a2, eh,                 p11_m,             e),                 // 1/1
+            ll3_dm(n_ref, n_a1, n_a2, 0.5 * (1.0 - e),    e,                 0.5 * (1.0 - e)),   // 0/2
+            ll3_dm(n_ref, n_a1, n_a2, eh,                 0.5 * (1.0 - eh),  0.5 * (1.0 - eh)),  // 1/2
+            ll3_dm(n_ref, n_a1, n_a2, eh,                 e,                 p11_m)              // 2/2
+        };
     }
-    auto spl = out.pl;
+    int bg = 0;
+    for (int g = 1; g < 6; ++g) if (ll[g] > ll[bg]) bg = g;
+    double lmax = ll[bg];
+    for (int g = 0; g < 6; ++g) {
+        res.pl[g] = std::clamp(static_cast<int>(std::llround(-10.0 * (ll[g] - lmax) / std::log(10.0))), 0, 999);
+    }
+    res.pl[bg] = 0;
+    auto spl = res.pl;
     std::sort(spl.begin(), spl.end());
-    out.gq = std::clamp(spl[1], 0, 99);
-    return out;
+    res.gq = std::clamp(spl[1], 0, 99);
+    res.best_gt = bg;
+    return res;
 }
 
 // Unified Strand-Factored Beta-Binomial + Cavity + Smooth Composite Artifact Scorer
@@ -175,7 +238,11 @@ inline AlleleScore score_biallelic_locus(
     double alt_err_for_hom = -1.0,
     bool allow_mosaic = true,
     double het_ref_bias = 0.0,
-    bool allow_fast_reject = false
+    bool allow_fast_reject = false,
+    double k_het_in = 45.0,
+    double k_hom_in = 35.0,
+    double log_prior_ref_over_bio = 7.0,
+    int ploidy = 2
 ) {
     AlleleScore sc;
     int k = k0 + k1, n = n0 + n1;
@@ -187,15 +254,19 @@ inline AlleleScore score_biallelic_locus(
     sc.ll_00 = log_sfbb_null(k0, n0, k1, n1, e0, kappa0, e1, kappa1);
 
     // 2. Overdispersed Beta-Binomial Diploid Genotypes (0/1 and 1/1)
-    double p_het0 = std::clamp((0.5 - het_ref_bias) * (1.0 - e_hom) + 0.5 * e0, 0.15, 0.85);
-    double p_het1 = std::clamp((0.5 - het_ref_bias) * (1.0 - e_hom) + 0.5 * e1, 0.15, 0.85);
-    double k_het = 45.0;
-    sc.ll_01 = log_betabinom(k0, n0, p_het0 * k_het, (1.0 - p_het0) * k_het)
-             + log_betabinom(k1, n1, p_het1 * k_het, (1.0 - p_het1) * k_het);
+    // Symmetric error on 0/1 hets (alt->ref and ref->alt slippage cancel): p_het stays centered at 0.5 - het_ref_bias!
+    double p_het0 = std::clamp(0.5 - het_ref_bias, 0.25, 0.75);
+    double p_het1 = std::clamp(0.5 - het_ref_bias, 0.25, 0.75);
+    double k_het = std::clamp(k_het_in, 15.0, 250.0);
+    sc.ll_01 = (ploidy == 1)
+             ? -1e30
+             : (log_betabinom(k0, n0, p_het0 * k_het, (1.0 - p_het0) * k_het)
+              + log_betabinom(k1, n1, p_het1 * k_het, (1.0 - p_het1) * k_het));
 
     double p_hom = std::clamp(1.0 - e_hom, 0.65, 0.992);
-    double k_hom0 = std::clamp(std::min(kappa0, 35.0), 12.0, 35.0);
-    double k_hom1 = std::clamp(std::min(kappa1, 35.0), 12.0, 35.0);
+    double k_hom_cap = std::clamp(k_hom_in, 12.0, 150.0);
+    double k_hom0 = std::clamp(std::min(kappa0, k_hom_cap), 12.0, k_hom_cap);
+    double k_hom1 = std::clamp(std::min(kappa1, k_hom_cap), 12.0, k_hom_cap);
     sc.ll_11 = log_betabinom(k0, n0, p_hom * k_hom0, (1.0 - p_hom) * k_hom0)
              + log_betabinom(k1, n1, p_hom * k_hom1, (1.0 - p_hom) * k_hom1);
 
@@ -204,7 +275,7 @@ inline AlleleScore score_biallelic_locus(
     double vaf_chk = static_cast<double>(k) / std::max(1, n);
     bool maybe_mosaic = (allow_mosaic && n >= 35 && k >= 4 && vaf_chk < 0.22);
     double quick_dip_bf = std::max(sc.ll_01, sc.ll_11) - sc.ll_00;
-    bool has_cav = (cav.t0 >= 2 && cav.t1 >= 2);
+    bool has_cav = ((cav.t0 >= 2 && cav.t1 >= 2) || (cav.t0_w >= 1.5 && cav.t1_w >= 1.5));
     if (allow_fast_reject && !has_cav && quick_dip_bf < 1.5) {
         bool mos_possible = false;
         if (maybe_mosaic) {
@@ -261,77 +332,61 @@ inline AlleleScore score_biallelic_locus(
         sc.ll_str_art = log_sum_exp(ll_str_plus, ll_str_minus) - std::log(2.0);
     }
 
-    // 5. Leave-One-Locus-Out Cavity Phased Genotype Refinement
+    // 5. Exact Unified Phased Genotype Likelihood (continuous & strictly monotone; zero ladders, dead zones, or caps!)
     double ll_01_eff = sc.ll_01;
     double ll_11_eff = sc.ll_11;
+    double ll_mos_eff = sc.ll_mos;
     double vaf = static_cast<double>(k) / n;
 
-    bool phased_mos_contradicted = false;
-    if (cav.t0 >= 4 && cav.t1 >= 4) {
-        double f0 = static_cast<double>(cav.a0) / cav.t0;
-        double f1 = static_cast<double>(cav.a1) / cav.t1;
-        double f_min = std::min(f0, f1);
-        double f_max = std::max(f0, f1);
-        double f_diff = f_max - f_min;
+    double a0_u = (cav.t0_w > 0.0 || cav.t1_w > 0.0) ? cav.a0_w : static_cast<double>(cav.a0);
+    double t0_u = (cav.t0_w > 0.0 || cav.t1_w > 0.0) ? cav.t0_w : static_cast<double>(cav.t0);
+    double a1_u = (cav.t0_w > 0.0 || cav.t1_w > 0.0) ? cav.a1_w : static_cast<double>(cav.a1);
+    double t1_u = (cav.t0_w > 0.0 || cav.t1_w > 0.0) ? cav.t1_w : static_cast<double>(cav.t1);
 
-        // If phased reads exist and a mosaic candidate appears on BOTH parental haplotypes -> paralog/artifact, not cis-mosaic!
-        if (cav.a0 >= 2 && cav.a1 >= 2 && vaf < 0.25) phased_mos_contradicted = true;
+    if (ploidy == 2 && (t0_u + t1_u) >= 3.0 && t0_u >= 1.0 && t1_u >= 1.0) {
+        double k_ph = std::clamp(std::min(k_het, k_hom_cap), 15.0, 60.0);
+        double p_hi = std::clamp(1.0 - std::max(e_hom, 0.06), 0.55, 0.96);
+        double p_lo = std::clamp(std::max(e_avg, 0.015), 0.01, 0.35);
 
-        double p_hi = std::clamp(1.0 - std::max(e_hom, 0.08), 0.60, 0.96);
-        double p_lo = std::clamp(std::max(e_avg, 0.03), 0.02, 0.35);
-        double k_cav = 25.0;
-        double ll_h10 = log_betabinom(cav.a0, cav.t0, p_hi * k_cav, (1.0 - p_hi) * k_cav)
-                      + log_betabinom(cav.a1, cav.t1, p_lo * k_cav, (1.0 - p_lo) * k_cav);
-        double ll_h01 = log_betabinom(cav.a0, cav.t0, p_lo * k_cav, (1.0 - p_lo) * k_cav)
-                      + log_betabinom(cav.a1, cav.t1, p_hi * k_cav, (1.0 - p_hi) * k_cav);
+        // Exact marginalized exchangeable (symmetric-across-haplotypes) Beta-Binomial(0.5, 0.5) competitor
+        double ll_sym_ph = log_betabinom_cont(a0_u + a1_u, t0_u + t1_u, 0.5, 0.5)
+                         + log_choose_cont(t0_u, a0_u) + log_choose_cont(t1_u, a1_u)
+                         - log_choose_cont(t0_u + t1_u, a0_u + a1_u);
+
+        double ll_h10 = log_betabinom_cont(a0_u, t0_u, p_hi * k_ph, (1.0 - p_hi) * k_ph)
+                      + log_betabinom_cont(a1_u, t1_u, p_lo * k_ph, (1.0 - p_lo) * k_ph);
+        double ll_h01 = log_betabinom_cont(a0_u, t0_u, p_lo * k_ph, (1.0 - p_lo) * k_ph)
+                      + log_betabinom_cont(a1_u, t1_u, p_hi * k_ph, (1.0 - p_hi) * k_ph);
         double ll_het_ph = log_sum_exp(ll_h10, ll_h01) - std::log(2.0);
-        // Marginalized symmetric-across-haplotypes Beta-Binomial(0.5, 0.5) (exact marginal, not plug-in MLE!)
-        double ll_sym_ph = log_betabinom(cav.a0 + cav.a1, cav.t0 + cav.t1, 0.5, 0.5)
-                         + log_choose(cav.t0, cav.a0) + log_choose(cav.t1, cav.a1)
-                         - log_choose(cav.t0 + cav.t1, cav.a0 + cav.a1);
-        double ph_het_vs_sym = ll_het_ph - ll_sym_ph;
+        // Conditional haplotype-split log-likelihood ratio (strictly orthogonal to marginal (k, n)!):
+        // Under 1/1 both parental haplotypes carry the alt allele (exchangeable -> ll_11_ph == ll_sym_ph -> delta = 0).
+        // Under 0/1 the alt allele segregates strictly onto one haplotype -> delta = ll_het_ph - ll_sym_ph!
+        ll_01_eff += (ll_het_ph - ll_sym_ph);
 
-        if (cav.within_hap_strand_ok && cav.log_cav_het > 1.0 && f_diff >= 0.22) {
-            ll_01_eff += std::min(16.0, cav.log_cav_het);
-        } else if (ph_het_vs_sym < -2.5 && f_diff < 0.20) {
-            ll_01_eff += std::max(-25.0, ph_het_vs_sym);
-            // Symmetric high alt rate across both parental haplotypes supports 1/1 (strictly bounded by actual site-bias likelihood)
-            // Smooth continuous empirical-error weighting for symmetric-across-haplotypes 1/1 genotypes
-            // (vanishes smoothly when e_hom is small; activates smoothly when hom-alt basecall error is high)
-            double w_sym_err = 1.0 / (1.0 + std::exp(-(e_hom - 0.08) / 0.015));
-            double f_excess = std::max(0.0, f_min - std::max(0.38, 3.0 * e_avg));
-            double w_sym = w_sym_err * (1.0 - std::exp(-f_excess / 0.05));
-            if (w_sym > 1e-3 && (cav.a0 + cav.a1) >= 8) {
-                double p_sym_hom = std::clamp(f_min, 0.38, 0.99);
-                double ll_hom_sym = log_betabinom(k0, n0, p_sym_hom * k_hom0, (1.0 - p_sym_hom) * k_hom0)
-                                  + log_betabinom(k1, n1, p_sym_hom * k_hom1, (1.0 - p_sym_hom) * k_hom1);
-                double ll_blend = sc.ll_11 + w_sym * std::max(0.0, (ll_hom_sym - 1.5) - sc.ll_11);
-                ll_11_eff = std::max(ll_11_eff, ll_blend);
-            }
-        }
-    } else if (cav.within_hap_strand_ok && cav.log_cav_het > 0.0) {
-        ll_01_eff += std::min(10.0, cav.log_cav_het);
+        // Exact continuous cis-haplotype mosaic marginal vs exchangeable paralog (zero -8 hard veto!)
+        double p_m0 = std::clamp((a0_u + 0.5) / (t0_u + 1.0), p_lo, 0.99);
+        double p_m1 = std::clamp((a1_u + 0.5) / (t1_u + 1.0), p_lo, 0.99);
+        double ll_mh0 = log_betabinom_cont(a0_u, t0_u, p_m0 * k_ph, (1.0 - p_m0) * k_ph)
+                      + log_betabinom_cont(a1_u, t1_u, p_lo * k_ph, (1.0 - p_lo) * k_ph);
+        double ll_mh1 = log_betabinom_cont(a0_u, t0_u, p_lo * k_ph, (1.0 - p_lo) * k_ph)
+                      + log_betabinom_cont(a1_u, t1_u, p_m1 * k_ph, (1.0 - p_m1) * k_ph);
+        ll_mos_eff += (log_sum_exp(ll_mh0, ll_mh1) - std::log(2.0) - ll_sym_ph);
     }
 
-    double ll_dip = log_sum_exp(ll_01_eff, ll_11_eff) - std::log(2.0);
+    double ll_dip = (ploidy == 1) ? ll_11_eff : (log_sum_exp(ll_01_eff, ll_11_eff) - std::log(2.0));
     sc.log_bf_dip = ll_dip - sc.ll_00;
-
-    // For mosaic: include cis-haplotype cavity log-BF (positive if cis-exclusive, negative if split across both haps!)
-    double cav_mos_term = (cav.within_hap_strand_ok) ? cav.log_cav_mos : std::min(0.0, cav.log_cav_mos);
-    if (phased_mos_contradicted) cav_mos_term = std::min(cav_mos_term, -8.0);
-    double ll_mos_eff = sc.ll_mos + cav_mos_term;
     sc.log_bf_mos = ll_mos_eff - sc.ll_00;
 
     double best_ll_bio = ll_dip;
     bool strand_balanced_mos = (n0 < 8 || n1 < 8) || (k0 >= 2 && k1 >= 2);
-    if (allow_mosaic && !phased_mos_contradicted && strand_balanced_mos &&
+    if (allow_mosaic && ploidy == 2 && strand_balanced_mos &&
         n >= 35 && k >= 4 && vaf < 0.22 && ll_mos_eff > ll_dip + 3.0) {
         sc.is_mosaic = true;
         best_ll_bio = ll_mos_eff;
         sc.best_gt = 3;
     } else {
         sc.is_mosaic = false;
-        sc.best_gt = (ll_11_eff > ll_01_eff) ? 2 : 1;
+        sc.best_gt = (ploidy == 1 || ll_11_eff > ll_01_eff) ? 2 : 1;
     }
 
     // 6. Exact C^inf Smooth Composite Mixture Bayes Factor on Ref-prior scale!
@@ -343,7 +398,7 @@ inline AlleleScore score_biallelic_locus(
     if (sc.ll_str_art > -1e20) {
         // Ref-vs-bio typical scale offset (log(pi_ref/pi_bio) ~= 7.0) aligns artifact odds with Ref BF scale smoothly
         double log_bio_over_str_prior = best_ll_bio - (sc.ll_str_art + log_pi_art_ratio);
-        log_bf_comp = -log_sum_exp(-raw_bf, -(log_bio_over_str_prior + 7.0));
+        log_bf_comp = -log_sum_exp(-raw_bf, -(log_bio_over_str_prior + log_prior_ref_over_bio));
     }
     double z_ex = std::max(0.0, z_end_raw - 2.0);
     sc.log_end_pen = -0.5 * z_ex * z_ex;
@@ -352,7 +407,7 @@ inline AlleleScore score_biallelic_locus(
     double log_bf_dip_comp = sc.log_bf_dip;
     if (sc.ll_str_art > -1e20) {
         double dip_over_str = ll_dip - (sc.ll_str_art + log_pi_art_ratio);
-        log_bf_dip_comp = -log_sum_exp(-sc.log_bf_dip, -(dip_over_str + 7.0));
+        log_bf_dip_comp = -log_sum_exp(-sc.log_bf_dip, -(dip_over_str + log_prior_ref_over_bio));
     }
     sc.log_bf_dip_net = log_bf_dip_comp + sc.log_end_pen + sc.log_paralog_pen;
     double ll_dip_comp_null = ll_dip - log_bf_dip_comp;
@@ -364,12 +419,17 @@ inline AlleleScore score_biallelic_locus(
     sc.g_raw = {g0, g1, g2};
     double gmax = std::max({g0, g1, g2});
     auto to_pl = [&](double g) {
-        return std::clamp(static_cast<int>(std::llround(-10.0 * (g - gmax) / std::log(10.0))), 0, 999);
+        double raw = std::clamp(-10.0 * (g - gmax) / std::log(10.0), 0.0, 999.0);
+        return static_cast<int>(std::llround(raw));
     };
     sc.pl = {to_pl(g0), to_pl(g1), to_pl(g2)};
-    std::array<int, 3> sorted_pl = sc.pl;
-    std::sort(sorted_pl.begin(), sorted_pl.end());
-    sc.gq = std::clamp(sorted_pl[1], 0, 99);
+    if (ploidy == 1) {
+        sc.gq = std::clamp(std::max(sc.pl[0], sc.pl[2]), 0, 99);
+    } else {
+        std::array<int, 3> sorted_pl = sc.pl;
+        std::sort(sorted_pl.begin(), sorted_pl.end());
+        sc.gq = std::clamp(sorted_pl[1], 0, 99);
+    }
 
     return sc;
 }

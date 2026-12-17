@@ -33,7 +33,7 @@ def _write_bam(tmp_path, fname, chrom, clen, reads_fn, fmt="bam", ref_fa=None):
 
 
 def test_version_and_api():
-    assert chiasm.__version__ == "1.3.0"
+    assert chiasm.__version__ == "1.4.0"
     assert callable(chiasm.call_variants)
     assert callable(chiasm.calibrate_channel)
 
@@ -330,7 +330,7 @@ def test_regression_v110_pl_gt_zero_readname_perm160x_and_single_strand_clip(tmp
 
 @pytest.mark.skipif(not HAS_PYSAM, reason='pysam required')
 def test_regression_v120_base_hp_fallback_score_locus_and_cigar_seek(tmp_path):
-    """Regression tests for v1.3.0: sparse HP base fallback, exact public score_locus,
+    """Regression tests for v1.4.0: sparse HP base fallback, exact public score_locus,
     no mosaic indels, and CigarIndex flanking-indel parity at env_beg."""
     import pysam
 

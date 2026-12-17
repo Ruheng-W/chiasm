@@ -22,8 +22,12 @@ PYBIND11_MODULE(_core, m) {
         .def_readonly("ins_mean", &chiasm::ChannelModel::ins_mean)
         .def_readonly("ins_sd", &chiasm::ChannelModel::ins_sd)
         .def_readonly("median_depth", &chiasm::ChannelModel::median_depth)
-        .def_readonly("mean_depth", &chiasm::ChannelModel::mean_depth)
-        .def_readonly("phi_depth", &chiasm::ChannelModel::phi_depth)
+        .def_readonly("k_het_emp", &chiasm::ChannelModel::k_het_emp)
+        .def_readonly("k_hom_emp", &chiasm::ChannelModel::k_hom_emp)
+        .def_readonly("eps_pe_tail", &chiasm::ChannelModel::eps_pe_tail)
+        .def_readonly("frac_spliced_reads", &chiasm::ChannelModel::frac_spliced_reads)
+        .def("ploidy_for", &chiasm::ChannelModel::ploidy_for)
+                .def_readonly("phi_depth", &chiasm::ChannelModel::phi_depth)
         .def_readonly("total_err_rate", &chiasm::ChannelModel::total_err_rate)
         .def_readonly("eps_chim", &chiasm::ChannelModel::eps_chim)
         .def_readonly("sigma_pos", &chiasm::ChannelModel::sigma_pos)
@@ -40,7 +44,6 @@ PYBIND11_MODULE(_core, m) {
             d["ins_mean"] = cm.ins_mean;
             d["ins_sd"] = cm.ins_sd;
             d["median_depth"] = cm.median_depth;
-            d["mean_depth"] = cm.mean_depth;
             d["phi_depth"] = cm.phi_depth;
             d["total_err_rate"] = cm.total_err_rate;
             d["e_sub_mean"] = std::vector<double>{cm.e_sub_mean[0], cm.e_sub_mean[1]};

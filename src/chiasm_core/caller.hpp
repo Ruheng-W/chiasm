@@ -14,6 +14,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <atomic>
 #include <htslib/sam.h>
 #include <htslib/faidx.h>
 
@@ -70,16 +71,18 @@ struct VcfRecord {
 };
 
 struct SitePileup {
-    uint16_t cnt_s0[4] = {0, 0, 0, 0};
-    uint16_t cnt_s1[4] = {0, 0, 0, 0};
+    uint32_t cnt_s0[4] = {0, 0, 0, 0};
+    uint32_t cnt_s1[4] = {0, 0, 0, 0};
     float wcnt_s0[4] = {0, 0, 0, 0};
     float wcnt_s1[4] = {0, 0, 0, 0};
-    uint16_t tot_dp = 0;
+    uint32_t tot_dp = 0;
     float sum_e_s0[4] = {0, 0, 0, 0};
     float sum_e_s1[4] = {0, 0, 0, 0};
     uint32_t mq_sum_alt = 0, mq_cnt_alt = 0;
     uint32_t mq_sum_ref = 0, mq_cnt_ref = 0;
-    uint16_t span_s0 = 0, span_s1 = 0;
+    uint32_t span_s0 = 0, span_s1 = 0;
+    float sum_d_ref = 0.0f;
+    uint32_t cnt_d_ref = 0;
 };
 
 struct ActiveSnpEv {
@@ -116,6 +119,12 @@ struct ChunkResult {
     int64_t covered_bases = 0;
 };
 
+struct WorkerHandles {
+    SamFilePtr fp;
+    HtsIdxPtr idx;
+    FaidxPtr fai;
+};
+
 inline ChunkResult process_chunk(
     const std::string& bam_path,
     const std::string& ref_path,
@@ -125,7 +134,8 @@ inline ChunkResult process_chunk(
     int64_t core_end,
     int64_t chrom_len,
     const ChannelModel& cm,
-    Paradigm paradigm
+    Paradigm paradigm,
+    WorkerHandles* shared_wh = nullptr
 ) {
     ChunkResult out;
     bool use_cavity = (paradigm == Paradigm::UNIFIED || paradigm == Paradigm::CAVITY);
@@ -137,13 +147,22 @@ inline ChunkResult process_chunk(
     int64_t win_end = std::min<int64_t>(chrom_len, core_end + pad);
     if (win_end <= win_beg + 10) return out;
 
-    SamFilePtr fp = open_alignment_file(bam_path, ref_path);
-    HtsIdxPtr idx(sam_index_load(fp.get(), bam_path.c_str()));
-    FaidxPtr fai(fai_load(ref_path.c_str()));
-    if (!idx || !fai) throw std::runtime_error("Cannot open alignment/FASTA index for chunk processing");
+    WorkerHandles local_wh;
+    WorkerHandles* wh = shared_wh;
+    if (!wh) {
+        local_wh.fp = open_alignment_file(bam_path, ref_path);
+        local_wh.idx.reset(sam_index_load(local_wh.fp.get(), bam_path.c_str()));
+        local_wh.fai.reset(fai_load(ref_path.c_str()));
+        wh = &local_wh;
+    }
+    if (!wh->fp || !wh->idx || !wh->fai) throw std::runtime_error("Cannot open alignment/FASTA index for chunk processing");
+    samFile* fp_raw = wh->fp.get();
+    hts_idx_t* idx_raw = wh->idx.get();
+    faidx_t* fai_raw = wh->fai.get();
+    const int chrom_ploidy = cm.ploidy_for(chrom);
 
     int fetched_len = 0;
-    char* rseq_raw = faidx_fetch_seq(fai.get(), chrom.c_str(), win_beg, win_end - 1, &fetched_len);
+    char* rseq_raw = faidx_fetch_seq(fai_raw, chrom.c_str(), win_beg, win_end - 1, &fetched_len);
     if (!rseq_raw || fetched_len <= 1) { free(rseq_raw); return out; }
     std::string ref(rseq_raw, fetched_len);
     free(rseq_raw);
@@ -151,7 +170,7 @@ inline ChunkResult process_chunk(
     win_end = win_beg + static_cast<int64_t>(W);
 
     std::vector<SitePileup> pile(W);
-    std::vector<uint16_t> total_dp(W, 0);
+    std::vector<uint32_t> total_dp(W, 0);
     int bsz = cm.depth_bin_size;
     std::vector<int> bin_starts((W + bsz - 1) / bsz, 0);
 
@@ -166,6 +185,7 @@ inline ChunkResult process_chunk(
         uint8_t strand = 0, strand2 = 0;
         uint8_t mapq = 0, mapq2 = 0;
         float nm_rate = 0.0f;
+        bool is_spliced = false;
     };
     std::vector<ReadMeta> reads_meta;
     std::unordered_map<std::string, uint32_t> qname_to_id;
@@ -174,15 +194,15 @@ inline ChunkResult process_chunk(
         uint32_t read_id;
         uint32_t rel_pos;
         uint8_t base, bq, strand, mapq;
-        uint16_t d_raw;
+        uint32_t d_raw;
     };
     std::vector<ReadMismatch> all_mismatches;
     all_mismatches.reserve(W);
 
-    HtsItrPtr it(sam_itr_queryi(idx.get(), tid, win_beg, win_end));
+    HtsItrPtr it(sam_itr_queryi(idx_raw, tid, win_beg, win_end));
     Bam1Ptr b(bam_init1());
     int ret = 0;
-    while (it && (ret = sam_itr_next(fp.get(), it.get(), b.get())) >= 0) {
+    while (it && (ret = sam_itr_next(fp_raw, it.get(), b.get())) >= 0) {
         uint16_t flg = b->core.flag;
         if (flg & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FDUP | BAM_FQCFAIL)) continue;
         int qlen = b->core.l_qseq;
@@ -204,6 +224,10 @@ inline ChunkResult process_chunk(
                 int op = bam_cigar_op(cig[k]);
                 if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF) r_aligned += bam_cigar_oplen(cig[k]);
             }
+        }
+        bool has_splice_skip = false;
+        for (int k = 0; k < n_cig; ++k) {
+            if (bam_cigar_op(cig[k]) == BAM_CREF_SKIP && bam_cigar_oplen(cig[k]) >= 20) { has_splice_skip = true; break; }
         }
         float nm_rate = (r_aligned >= 30) ? (static_cast<float>(r_edits) / r_aligned) : static_cast<float>(cm.mu_nm_rate);
 
@@ -243,14 +267,14 @@ inline ChunkResult process_chunk(
         extract_sa_sv_signatures(b.get(), chrom, win_beg, win_end, rid, sv_sigs);
 
         // 2. Discordant Paired-End SV signatures & anchored unmapped-mate tracking (auto-active iff paired-end)
-        if (cm.is_paired && mapq >= 20) {
+        if (cm.is_paired && mapq >= 20 && !has_splice_skip && cm.frac_spliced_reads < 0.05) {
             if (!(flg & BAM_FMUNMAP) && b->core.mtid == tid) {
                 int64_t mpos = b->core.mpos;
                 bool mrev = (flg & BAM_FMREVERSE) != 0;
                 bool rev = (strand == 1);
                 // Paired-end template spans both forward and reverse mates -> balanced template strand!
                 uint8_t tpl_strand = static_cast<uint8_t>(strand);
-                if (aln_pos < mpos && (mpos - aln_pos) <= 200000) {
+                if (aln_pos < mpos && (mpos - aln_pos) <= 50000000) {
                     int64_t span = (mpos + qlen) - aln_pos;
                     if (!rev && mrev) {
                         double del_thresh = std::max(cm.ins_p995, cm.ins_mean + 2.5 * cm.ins_sd);
@@ -263,12 +287,12 @@ inline ChunkResult process_chunk(
                         }
                     } else if (rev && !mrev) {
                         int32_t dlen = static_cast<int32_t>(mpos + qlen - aln_pos);
-                        if (dlen >= 200 && dlen <= 200000 && aln_pos >= win_beg && aln_pos < win_end) {
+                        if (dlen >= 200 && dlen <= 50000000 && aln_pos >= win_beg && aln_pos < win_end) {
                             sv_sigs.push_back({SvType::DUP, aln_pos, mpos + qlen, dlen, rid, tpl_strand, mapq, 2, 0.5f, ""});
                         }
                     } else if (rev == mrev) {
                         int32_t ilen = static_cast<int32_t>(mpos - aln_pos);
-                        if (ilen >= 200 && ilen <= 200000 && aln_pos >= win_beg && aln_pos < win_end) {
+                        if (ilen >= 200 && ilen <= 50000000 && aln_pos >= win_beg && aln_pos < win_end) {
                             sv_sigs.push_back({SvType::INV, aln_pos, mpos, ilen, rid, tpl_strand, mapq, 2, 0.5f, ""});
                         }
                     }
@@ -286,6 +310,12 @@ inline ChunkResult process_chunk(
         std::vector<RawGap> read_gaps;
 
         int smarg = std::clamp(static_cast<int>(0.07 * cm.mean_rlen), 6, 10);
+        int64_t mate_ov_beg = -1, mate_ov_end = -1;
+        if (cm.is_paired && (flg & BAM_FREAD2) && !(flg & BAM_FMUNMAP) && b->core.mtid == tid) {
+            int64_t mb = b->core.mpos;
+            int64_t me = mb + qlen;
+            if (mb < aln_end && me > aln_pos) { mate_ov_beg = mb; mate_ov_end = me; }
+        }
         int64_t rpos = aln_pos;
         int qpos = 0;
         for (int k = 0; k < n_cig; ++k) {
@@ -295,6 +325,7 @@ inline ChunkResult process_chunk(
                 int64_t seg_beg = std::max(rpos, win_beg);
                 int64_t seg_end = std::min(rpos + ol, win_end);
                 for (int64_t rp = seg_beg; rp < seg_end; ++rp) {
+                    if (mate_ov_beg >= 0 && rp >= mate_ov_beg && rp < mate_ov_end) continue;
                     int qp = qpos + static_cast<int>(rp - rpos);
                     if (qp < 0 || qp >= qlen) break;
                     size_t wi = static_cast<size_t>(rp - win_beg);
@@ -303,10 +334,10 @@ inline ChunkResult process_chunk(
                     int rb = base2idx(ref[wi]);
                     int bq = qual[qp];
                     auto& sp = pile[wi];
-                    if (sp.tot_dp < 65000) { sp.tot_dp++; total_dp[wi]++; }
+                    if (sp.tot_dp < 2000000000u) { sp.tot_dp++; total_dp[wi]++; }
                     if (rp >= aln_pos + smarg && rp + smarg < aln_end) {
-                        if (strand == 0) { if (sp.span_s0 < 65000) sp.span_s0++; }
-                        else             { if (sp.span_s1 < 65000) sp.span_s1++; }
+                        if (strand == 0) { if (sp.span_s0 < 2000000000u) sp.span_s0++; }
+                        else             { if (sp.span_s1 < 2000000000u) sp.span_s1++; }
                     }
                     double e_bq_raw = cm.sub_alt_err(strand, bq);
                     double e_mq = std::pow(10.0, -0.1 * static_cast<double>(mapq));
@@ -314,20 +345,23 @@ inline ChunkResult process_chunk(
                     double e_tot_base = std::clamp(3.0 * e_bq_raw, 0.0, 0.75);
                     float w_obs = static_cast<float>(std::max(0.0, 1.0 - (4.0 / 3.0) * e_tot_base) * (1.0 - e_mq));
                     if (strand == 0) {
-                        if (sp.cnt_s0[qb] < 65000) sp.cnt_s0[qb]++;
+                        if (sp.cnt_s0[qb] < 2000000000u) sp.cnt_s0[qb]++;
                         sp.wcnt_s0[qb] += w_obs;
                         sp.sum_e_s0[qb] += static_cast<float>(e_site);
                     } else {
-                        if (sp.cnt_s1[qb] < 65000) sp.cnt_s1[qb]++;
+                        if (sp.cnt_s1[qb] < 2000000000u) sp.cnt_s1[qb]++;
                         sp.wcnt_s1[qb] += w_obs;
                         sp.sum_e_s1[qb] += static_cast<float>(e_site);
                     }
                     if (rb >= 0) {
-                        if (qb == rb) { sp.mq_sum_ref += mapq; sp.mq_cnt_ref++; }
-                        else {
+                        int raw_qp = raw_l_hclip + qp;
+                        uint32_t d_raw = static_cast<uint32_t>(std::max(0, std::min(raw_qp, raw_qlen - 1 - raw_qp)));
+                        if (qb == rb) {
+                            sp.mq_sum_ref += mapq; sp.mq_cnt_ref++;
+                            sp.sum_d_ref += static_cast<float>(d_raw);
+                            sp.cnt_d_ref++;
+                        } else {
                             sp.mq_sum_alt += mapq; sp.mq_cnt_alt++;
-                            int raw_qp = raw_l_hclip + qp;
-                            uint16_t d_raw = static_cast<uint16_t>(std::max(0, std::min(raw_qp, raw_qlen - 1 - raw_qp)));
                             all_mismatches.push_back({rid, static_cast<uint32_t>(wi),
                                                       static_cast<uint8_t>(qb), static_cast<uint8_t>(bq),
                                                       static_cast<uint8_t>(strand), mapq, d_raw});
@@ -452,6 +486,7 @@ inline ChunkResult process_chunk(
         bool is_strong_het = false;
         bool realign_suppressed = false;
         bool realigned = false;
+    bool is_assembled = false;
         int n_ref_realigned = -1;
         int hp_base = -1;
         std::vector<std::pair<uint32_t, uint8_t>> alt_reads;
@@ -501,15 +536,14 @@ inline ChunkResult process_chunk(
 
         double mq_alt = (sp.mq_cnt_alt > 0) ? static_cast<double>(sp.mq_sum_alt) / sp.mq_cnt_alt : 60.0;
         double mq_ref = (sp.mq_cnt_ref > 0) ? static_cast<double>(sp.mq_sum_ref) / sp.mq_cnt_ref : 60.0;
-        double mq_pen = (mq_alt < 12.0 && mq_ref > 35.0) ? -12.0 : ((mq_alt < 5.0) ? -10.0 : 0.0);
-
-        // Paralog MAPQ drop check specifically for low-VAF mosaic candidates
-        bool mos_mq_ok = !(mq_ref >= 45.0 && mq_alt < 35.0);
+        double mq_pen = 0.0;
+        bool mos_mq_ok = true;
 
         AlleleScore sc = score_biallelic_locus(
             k0, n0, k1, n1,
             e0, cm.kappa_sub[0], e1, cm.kappa_sub[1],
-            cm.log_pi_art_ratio, 0.0, mq_pen, CavityCounts{}, cm.e_hom_sub_emp, mos_mq_ok, 0.0, true
+            cm.log_pi_art_ratio, 0.0, mq_pen, CavityCounts{}, cm.e_hom_sub_emp, mos_mq_ok, 0.0, true,
+            cm.k_het_emp, cm.k_hom_emp, 7.0, chrom_ploidy
         );
         if (sc.log_bf_net < 4.0) continue;
 
@@ -549,6 +583,8 @@ inline ChunkResult process_chunk(
             snp_ev[ci].alt_d_raw.push_back(mm.d_raw);
             if (mm.read_id < reads_meta.size()) snp_ev[ci].alt_nm.push_back(reads_meta[mm.read_id].nm_rate);
             cands[ci].alt_reads.push_back({mm.read_id, mm.strand});
+        } else if (cands[ci].alt2_b >= 0 && mm.base == static_cast<uint8_t>(cands[ci].alt2_b)) {
+            cands[ci].alt2_reads.push_back(mm.read_id);
         }
     }
     for (size_t ci = 0; ci < cands.size(); ++ci) {
@@ -556,25 +592,22 @@ inline ChunkResult process_chunk(
         if (cl.is_indel) continue;
         const auto& ev = snp_ev[ci];
         if (ev.alt_d_raw.size() >= 4) {
+            size_t wi_s = static_cast<size_t>(cl.pos0 - win_beg);
             double half_L = std::max(50.0, 0.5 * cm.mean_rlen);
-            double mu_u = 0.5 * half_L;
-            double sd_u = half_L / std::sqrt(12.0 * ev.alt_d_raw.size());
-            double mean_d = std::accumulate(ev.alt_d_raw.begin(), ev.alt_d_raw.end(), 0.0) / ev.alt_d_raw.size();
-            double z_end = (mu_u - mean_d) / std::max(1.0, sd_u);
-            int near_end = 0;
-            for (int d : ev.alt_d_raw) if (d < 8) ++near_end;
-            double p_near = std::min(0.25, 16.0 / std::max(80.0, cm.mean_rlen));
-            double z_near = (near_end - ev.alt_d_raw.size() * p_near) /
-                            std::sqrt(std::max(1.0, ev.alt_d_raw.size() * p_near * (1.0 - p_near)));
-            if (z_end > 2.5 && z_near > 3.0 && static_cast<double>(near_end) / ev.alt_d_raw.size() > 0.55) {
-                cl.z_end_raw = std::max(z_end, z_near);
-            }
+            double mu_ref = (pile[wi_s].cnt_d_ref >= 4) ? (pile[wi_s].sum_d_ref / pile[wi_s].cnt_d_ref) : (0.5 * half_L);
+            double mean_alt = std::accumulate(ev.alt_d_raw.begin(), ev.alt_d_raw.end(), 0.0) / ev.alt_d_raw.size();
+            double n_alt_d = static_cast<double>(ev.alt_d_raw.size());
+            double n_ref_d = std::max(4.0, static_cast<double>(pile[wi_s].cnt_d_ref));
+            double var_u = (half_L * half_L) / 12.0;
+            double se_diff = std::sqrt(var_u * (1.0 / n_alt_d + 1.0 / n_ref_d));
+            double z_pos = (mu_ref - mean_alt) / std::max(1.0, se_diff);
+            cl.z_end_raw = std::max(0.0, z_pos - 1.5);
         }
-        if (ev.alt_nm.size() >= 4 && cl.mq_alt < 45.0) {
+        if (ev.alt_nm.size() >= 4) {
             double mean_nm = std::accumulate(ev.alt_nm.begin(), ev.alt_nm.end(), 0.0) / ev.alt_nm.size();
-            if (mean_nm > cm.mu_nm_rate + 5.0 * cm.sd_nm_rate + 0.035) {
-                cl.log_paralog_pen -= 12.0;
-            }
+            double z_nm = (mean_nm - (cm.mu_nm_rate + 0.02)) / std::max(0.005, cm.sd_nm_rate);
+            double mq_drop = std::max(0.0, (cl.mq_ref - cl.mq_alt) - 12.0) / 10.0;
+            cl.log_paralog_pen -= std::max(0.0, z_nm - 4.0) + 1.5 * std::max(0.0, mq_drop - 1.0);
         }
     }
 
@@ -712,12 +745,12 @@ inline ChunkResult process_chunk(
                 n0_eff = std::max(k0, dp_full / 2);
                 n1_eff = std::max(k1, dp_full - n0_eff);
             }
-            double geom_trunc = std::clamp(std::abs(g->len) / std::max(100.0, cm.mean_rlen), 0.0, 0.15);
             double p_slip_hp = pure_hp ? cm.hp_slip_rate(hpl) : 0.0;
-            double e_hom_ind = std::clamp(0.03 + 0.85 * (e0 + e1) + 0.65 * p_slip_hp + geom_trunc, 0.03, 0.35);
-            double het_bias = std::clamp(0.015 + 0.4 * geom_trunc, 0.015, 0.06);
+            double e_hom_ind = cm.indel_hom_err(e0, e1, p_slip_hp, g->len);
+            double het_bias = cm.indel_het_bias(g->len);
             auto sc = score_biallelic_locus(k0, n0_eff, k1, n1_eff, e0, k0_cap, e1, k1_cap,
-                                            cm.log_pi_art_ratio, 0.0, 0.0, CavityCounts{}, e_hom_ind, false, het_bias, true);
+                                            cm.log_pi_art_ratio, 0.0, 0.0, CavityCounts{}, e_hom_ind, false, het_bias, true,
+                                            cm.k_het_emp, cm.k_hom_emp, 7.0, chrom_ploidy);
             return {sc, k0, n0_eff, k1, n1_eff, e0, k0_cap, e1, k1_cap, pure_hp, eff_hb};
         };
 
@@ -729,7 +762,7 @@ inline ChunkResult process_chunk(
         if (sc1.log_bf_net < 2.5 && !keep_for_cav) continue;
 
         double mq_alt = g1->mq_sum / std::max(1, sup);
-        double mq_pen = -0.4 * std::max(0.0, 25.0 - mq_alt);
+        double mq_pen = 0.0;
 
         if (g1->len > 0 && !g1->seqs.empty()) {
             std::string cons = consensus_insertion_seq(g1->seqs);
@@ -785,6 +818,101 @@ inline ChunkResult process_chunk(
         cands.push_back(std::move(cl));
     }
 
+
+    // STEP 1B-ASM: Active-Region Local de Bruijn Micro-Assembly on Soft-Clip Clusters
+    // Proposes soft-clipped 1-49 bp indels across any read length; every proposed allele MUST be
+    // confirmed by STEP 1C RLE-Forward Pair-HMM realignment on real covering reads (zero synthetic counts).
+    if (clip_obs.size() >= 3) {
+        std::vector<int64_t> clip_positions;
+        clip_positions.reserve(clip_obs.size());
+        for (const auto& co : clip_obs) {
+            if (co.pos0 >= core_beg && co.pos0 < core_end) clip_positions.push_back(co.pos0);
+        }
+        std::sort(clip_positions.begin(), clip_positions.end());
+        std::vector<int64_t> active_clip_centers;
+        for (size_t i = 0; i < clip_positions.size(); ) {
+            size_t j = i + 1;
+            while (j < clip_positions.size() && clip_positions[j] - clip_positions[i] <= 25) ++j;
+            if (j - i >= 3) active_clip_centers.push_back(clip_positions[(i + j) / 2]);
+            i = j;
+        }
+        if (!active_clip_centers.empty()) {
+            Bam1Ptr ab_ptr(bam_init1());
+            CigarIndex acidx;
+            std::string slice_buf;
+            for (int64_t ctr : active_clip_centers) {
+                int64_t eb = std::max<int64_t>(win_beg, ctr - 55);
+                int64_t ee = std::min<int64_t>(win_end, ctr + 55);
+                if (ee - eb < 50 || ee - eb > 160) continue;
+                std::string ref_w = ref.substr(eb - win_beg, ee - eb);
+                for (char& c : ref_w) c = std::toupper(static_cast<unsigned char>(c));
+                std::vector<std::string> local_reads;
+                local_reads.reserve(64);
+                HtsItrPtr it_a(sam_itr_queryi(idx_raw, tid, eb, ee));
+                int ar = 0;
+                while (it_a && (ar = sam_itr_next(fp_raw, it_a.get(), ab_ptr.get())) >= 0) {
+                    uint16_t flg = ab_ptr->core.flag;
+                    if (flg & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FDUP | BAM_FQCFAIL)) continue;
+                    if (ab_ptr->core.qual < 15 || ab_ptr->core.l_qseq < 30) continue;
+                    acidx.build(ab_ptr.get());
+                    if (extract_read_window_seq_indexed(ab_ptr.get(), acidx, eb, ee, eb + 16, ee - 16, slice_buf)) {
+                        local_reads.push_back(slice_buf);
+                    }
+                }
+                if (local_reads.size() < 4) continue;
+                std::sort(local_reads.begin(), local_reads.end());
+                auto haps = assemble_local_dbg_haplotypes(ref_w, local_reads, 2, 2);
+                for (const auto& h : haps) {
+                    LocalAssembledVariant lav;
+                    if (!extract_single_indel_from_hap(ref_w, h, eb, ref, win_beg, lav)) continue;
+                    if (lav.pos0 < core_beg || lav.pos0 >= core_end) continue;
+                    bool dup_c = false;
+                    for (auto& cl : cands) {
+                        if (cl.is_indel && cl.pos0 == lav.pos0) {
+                            if ((cl.ref_s == lav.ref_s && cl.alt1_s == lav.alt_s) ||
+                                (!cl.ma_alt2_s.empty() && cl.ma_alt2_s == lav.alt_s)) { dup_c = true; break; }
+                            if (cl.ma_alt2_s.empty() && lav.alt_s != cl.alt1_s) {
+                                cl.ma_ref_s = cl.ref_s; cl.ma_alt1_s = cl.alt1_s; cl.ma_alt2_s = lav.alt_s;
+                                if (cl.ma_ref_s.size() < lav.ref_s.size()) {
+                                    std::string pad_s = lav.ref_s.substr(cl.ma_ref_s.size());
+                                    cl.ma_ref_s = lav.ref_s; cl.ma_alt1_s += pad_s;
+                                } else if (lav.ref_s.size() < cl.ma_ref_s.size()) {
+                                    cl.ma_alt2_s += cl.ma_ref_s.substr(lav.ref_s.size());
+                                }
+                                cl.alt2_len = lav.indel_len;
+                                dup_c = true; break;
+                            }
+                        }
+                    }
+                    if (dup_c) continue;
+                    size_t wi_a = static_cast<size_t>(lav.pos0 - win_beg);
+                    int hpl = std::max<int>(hp_lens[wi_a], local_tandem_repeat_len(ref, wi_a));
+                    int hb = (wi_a + 1 < W) ? base2idx(ref[wi_a + 1]) : -1;
+                    std::string dseq = (lav.indel_len < 0) ? lav.ref_s.substr(1) : lav.alt_s.substr(1);
+                    bool php = (hpl >= 2 && hb >= 0 && !dseq.empty() && std::all_of(dseq.begin(), dseq.end(), [&](char c){ return base2idx(c) == hb; }));
+                    CandLocus cl;
+                    cl.pos0 = lav.pos0;
+                    cl.is_indel = true;
+                    cl.is_assembled = true;
+                    cl.allow_mosaic = false;
+                    cl.is_pure_hp = php;
+                    cl.hp_repeat_len = hpl;
+                    cl.hp_base = php ? hb : -1;
+                    cl.indel_len = lav.indel_len;
+                    cl.ref_s = lav.ref_s;
+                    cl.alt1_s = lav.alt_s;
+                    cl.k0 = 0; cl.k1 = 0; cl.n0 = 0; cl.n1 = 0; cl.dp = 0;
+                    cl.e0 = cm.indel_err(0, hpl, lav.indel_len, php, php ? hb : -1);
+                    cl.e1 = cm.indel_err(1, hpl, lav.indel_len, php, php ? hb : -1);
+                    cl.kappa0 = cm.indel_kappa(0, hpl, lav.indel_len, php ? hb : -1);
+                    cl.kappa1 = cm.indel_kappa(1, hpl, lav.indel_len, php ? hb : -1);
+                    cl.mq_alt = 40.0; cl.mq_ref = 40.0;
+                    cands.push_back(std::move(cl));
+                }
+            }
+        }
+    }
+
     // STEP 1C: Unified Single-Sweep Streaming Banded RLE-Forward Pair-HMM Local Haplotype Realignment
     // Runs uniformly across all read lengths and error regimes (zero platform/length/error switches,
     // zero stream-order read caps -> bit-exact permutation invariance at any depth).
@@ -820,7 +948,7 @@ inline ChunkResult process_chunk(
             if (cl.pos0 < core_beg || cl.pos0 >= core_end) continue;
             if (cl.pos0 < win_beg + 24 || cl.pos0 >= win_end - 24) continue;
             int sup = cl.k0 + cl.k1;
-            if (sup < 3 || cl.pass1_sc.log_bf_net < 4.5) continue;
+            if (!cl.is_assembled && (sup < 3 || cl.pass1_sc.log_bf_net < 4.5)) continue;
             bool is_shadow = false;
             for (size_t si : strong_indels) {
                 if (si == ci) continue;
@@ -959,13 +1087,13 @@ inline ChunkResult process_chunk(
                 max_core_end[i] = running_max;
             }
 
-            HtsItrPtr it_re(sam_itr_queryi(idx.get(), tid, core_beg, core_end));
+            HtsItrPtr it_re(sam_itr_queryi(idx_raw, tid, core_beg, core_end));
             Bam1Ptr rb_ptr(bam_init1());
             CigarIndex cidx;
             std::string rslice;
             size_t active_lo = 0;
             int rret = 0;
-            while (it_re && (rret = sam_itr_next(fp.get(), it_re.get(), rb_ptr.get())) >= 0) {
+            while (it_re && (rret = sam_itr_next(fp_raw, it_re.get(), rb_ptr.get())) >= 0) {
                 uint16_t flg = rb_ptr->core.flag;
                 if (flg & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FDUP | BAM_FQCFAIL)) continue;
                 if (rb_ptr->core.qual < 10 || rb_ptr->core.l_qseq <= 0) continue;
@@ -1128,6 +1256,8 @@ inline ChunkResult process_chunk(
             const auto& lc = cav.loci[ci];
             cc.a0 = lc.a0; cc.t0 = lc.t0;
             cc.a1 = lc.a1; cc.t1 = lc.t1;
+            cc.a0_w = lc.a0_w; cc.t0_w = lc.t0_w;
+            cc.a1_w = lc.a1_w; cc.t1_w = lc.t1_w;
             cc.log_cav_het = lc.log_cav_het;
             cc.log_cav_mos = lc.log_cav_mos;
             cc.within_hap_strand_ok = lc.within_hap_strand_ok;
@@ -1135,22 +1265,20 @@ inline ChunkResult process_chunk(
             ps_id = lc.ps_id;
         }
 
-        double e0_use = cl.e0, e1_use = cl.e1, k0_use = cl.kappa0, k1_use = cl.kappa1;
-        double geom_trunc = std::clamp(std::abs(cl.indel_len) / std::max(100.0, cm.mean_rlen), 0.0, 0.15);
+        double e_mq_ind = cl.is_indel ? (0.15 * std::pow(10.0, -0.1 * std::clamp(cl.mq_alt, 0.0, 60.0))) : 0.0;
+        double e0_use = std::min(0.45, cl.e0 + e_mq_ind), e1_use = std::min(0.45, cl.e1 + e_mq_ind);
+        double k0_use = cl.kappa0, k1_use = cl.kappa1;
         double p_slip_hp = (cl.is_indel && cl.is_pure_hp) ? cm.hp_slip_rate(cl.hp_repeat_len) : 0.0;
-        double e_hom = cl.is_indel
-            ? std::clamp(0.03 + 0.85 * (e0_use + e1_use) + 0.65 * p_slip_hp + (cl.realigned ? 0.0 : geom_trunc), 0.03, 0.35)
-            : cm.e_hom_sub_emp;
-        double het_bias = cl.is_indel
-            ? (cl.realigned ? 0.01 : std::clamp(0.015 + 0.4 * geom_trunc, 0.015, 0.06))
-            : 0.0;
+        double e_hom = cl.is_indel ? cm.indel_hom_err(e0_use, e1_use, p_slip_hp, cl.indel_len) : cm.e_hom_sub_emp;
+        double het_bias = cl.is_indel ? cm.indel_het_bias(cl.indel_len) : 0.0;
 
         AlleleScore sc = score_biallelic_locus(
             cl.k0, cl.n0, cl.k1, cl.n1,
             e0_use, k0_use, e1_use, k1_use,
             cm.log_pi_art_ratio,
             cl.z_end_raw, cl.log_paralog_pen,
-            cc, e_hom, cl.allow_mosaic, het_bias
+            cc, e_hom, cl.allow_mosaic, het_bias,
+            false, cm.k_het_emp, cm.k_hom_emp, 7.0, chrom_ploidy
         );
 
         // Exact 3-Allele Diploid Multi-Allelic 1/2 Likelihood Comparison (with exact 6-element PL & consistent GQ!)
@@ -1176,14 +1304,12 @@ inline ChunkResult process_chunk(
             double e_1to2 = hp_slip_neighbor ? std::max(0.18, 0.5 * (e2_0 + e2_1)) : std::clamp(0.5 * (e2_0 + e2_1), 1e-4, 0.15);
             double e_ref_12 = std::clamp(std::max(e_hom, 0.06), 0.05, 0.28);
 
-            double ll_tri_01 = ref_tot * std::log(0.5 * (1.0 - e_1to2)) + k1_tot * std::log(0.5 * (1.0 - e_1to2)) + k2_tot * std::log(e_1to2);
-            double ll_tri_11 = ref_tot * std::log(e_ref_12) + k1_tot * std::log(std::max(0.2, 1.0 - e_ref_12 - e_1to2)) + k2_tot * std::log(e_1to2);
-            double ll_tri_12 = ref_tot * std::log(e_ref_12) + k1_tot * std::log(0.5 * (1.0 - e_ref_12)) + k2_tot * std::log(0.5 * (1.0 - e_ref_12));
 
             AlleleScore sc2 = score_biallelic_locus(
                 cl.k2_0, cl.k2_0 + ref_tot / 2, cl.k2_1, cl.k2_1 + (ref_tot - ref_tot / 2),
                 e2_0, k2_kap0, e2_1, k2_kap1,
-                cm.log_pi_art_ratio, 0.0, cl.log_paralog_pen, CavityCounts{}, e_hom, false, het_bias
+                cm.log_pi_art_ratio, 0.0, cl.log_paralog_pen, CavityCounts{}, e_hom, false, het_bias,
+                false, cm.k_het_emp, cm.k_hom_emp, 7.0, chrom_ploidy
             );
 
             int a1_h0 = 0, a1_h1 = 0, a2_h0 = 0, a2_h1 = 0;
@@ -1201,20 +1327,15 @@ inline ChunkResult process_chunk(
                     }
                 }
             }
-            bool opp_haps = ((a1_h0 >= 3 && a2_h1 >= 3 && a1_h0 > 3 * a1_h1 && a2_h1 > 3 * a2_h0) ||
-                             (a1_h1 >= 3 && a2_h0 >= 3 && a1_h1 > 3 * a1_h0 && a2_h0 > 3 * a2_h1));
-            bool same_haps_slip = ((a1_h0 >= 3 && a1_h1 >= 3) && (a2_h0 >= 2 && a2_h1 >= 2));
-
-            bool alt1_single_hap = opp_haps || (cc.t0 >= 4 && cc.t1 >= 4 && cc.log_cav_het >= 4.0);
-            double ma_margin = opp_haps ? -2.0 : (alt1_single_hap ? 1.0 : 2.5);
-            bool not_hp_shadow = opp_haps || (!same_haps_slip && ((!hp_slip_neighbor) || (k2_tot * 2 >= k1_tot)));
-
-            if (not_hp_shadow && n_tri >= 6 && sc.log_bf_net >= 7.0 && sc2.log_bf_net >= 6.0 &&
-                ll_tri_12 > std::max(ll_tri_01, ll_tri_11) + ma_margin &&
-                k1_tot >= 3 && k2_tot >= 3 && (k1_tot + k2_tot) > ref_tot) {
-                double log_ph_12 = opp_haps ? (std::max(a1_h0 + a2_h1, a1_h1 + a2_h0) * std::log(2.0)) : 0.0;
-                auto cand_pl = compute_multiallelic_pl(ref_tot, k1_tot, k2_tot, e_1to2, e_ref_12, log_ph_12);
-                if (cand_pl.pl[4] == 0) {
+            int r_h0 = std::max(0, cc.t0 - a1_h0 - a2_h0);
+            int r_h1 = std::max(0, cc.t1 - a1_h1 - a2_h1);
+            if (chrom_ploidy == 2 && n_tri >= 6 && sc.log_bf_net >= 6.0 && sc2.log_bf_net >= 6.0 &&
+                k1_tot >= 3 && k2_tot >= 3) {
+                auto cand_pl = compute_multiallelic_pl(
+                    ref_tot, k1_tot, k2_tot, e_1to2, e_ref_12, 0.0, cm.k_het_emp,
+                    r_h0, a1_h0, a2_h0, r_h1, a1_h1, a2_h1
+                );
+                if (cand_pl.pl[4] == 0 && cand_pl.gq >= 6) {
                     is_ma = true;
                     sc.log_bf_net = std::max(sc.log_bf_net, sc2.log_bf_net);
                     ma_pl = cand_pl;
@@ -1249,7 +1370,12 @@ inline ChunkResult process_chunk(
         rec.is_multiallelic = is_ma;
         rec.ps_id = (ps_id > 0) ? ps_id : -1;
 
-        if (is_ma) {
+        if (chrom_ploidy == 1) {
+            rec.gt = "1";
+            rec.ps_id = -1;
+            rec.gq = std::clamp(sc.pl[0], 0, 99);
+            rec.pl_str = std::to_string(sc.pl[0]) + "," + std::to_string(sc.pl[2]);
+        } else if (is_ma) {
             if (phase > 0 && rec.ps_id > 0) rec.gt = "1|2";
             else if (phase < 0 && rec.ps_id > 0) rec.gt = "2|1";
             else { rec.gt = "1/2"; rec.ps_id = -1; }
@@ -1482,22 +1608,37 @@ inline CollectedCalls collect_chiasm_calls(const CallConfig& cfg) {
     }
     fai.reset(); idx.reset(); hdr.reset(); fp.reset();
 
-    // Exception-safe OpenMP parallel chunk processing (no exception ever crosses OpenMP boundary!)
+    // Exception-safe OpenMP parallel chunk processing with thread-local persistent htslib handles!
     std::vector<ChunkResult> results(chunks.size());
     std::exception_ptr worker_exc = nullptr;
-    omp_set_num_threads(std::max(1, cfg.threads));
-    #pragma omp parallel for schedule(dynamic, 1)
-    for (size_t i = 0; i < chunks.size(); ++i) {
-        if (worker_exc) continue;
+    std::atomic<bool> worker_failed{false};
+    int nt_call = std::max(1, cfg.threads);
+    #pragma omp parallel num_threads(nt_call)
+    {
+        WorkerHandles wh;
         try {
-            results[i] = process_chunk(cfg.bam_path, cfg.ref_path,
-                                       chunks[i].chrom, chunks[i].tid,
-                                       chunks[i].beg, chunks[i].end, chunks[i].clen,
-                                       cm, cfg.paradigm);
+            wh.fp = open_alignment_file(cfg.bam_path, cfg.ref_path);
+            wh.idx.reset(sam_index_load(wh.fp.get(), cfg.bam_path.c_str()));
+            wh.fai.reset(fai_load(cfg.ref_path.c_str()));
         } catch (...) {
             #pragma omp critical
             {
-                if (!worker_exc) worker_exc = std::current_exception();
+                if (!worker_exc) { worker_exc = std::current_exception(); worker_failed.store(true, std::memory_order_relaxed); }
+            }
+        }
+        #pragma omp for schedule(dynamic, 1)
+        for (size_t i = 0; i < chunks.size(); ++i) {
+            if (worker_failed.load(std::memory_order_relaxed)) continue;
+            try {
+                results[i] = process_chunk(cfg.bam_path, cfg.ref_path,
+                                           chunks[i].chrom, chunks[i].tid,
+                                           chunks[i].beg, chunks[i].end, chunks[i].clen,
+                                           cm, cfg.paradigm, &wh);
+            } catch (...) {
+                #pragma omp critical
+                {
+                    if (!worker_exc) { worker_exc = std::current_exception(); worker_failed.store(true, std::memory_order_relaxed); }
+                }
             }
         }
     }
@@ -1510,24 +1651,16 @@ inline CollectedCalls collect_chiasm_calls(const CallConfig& cfg) {
         for (auto& r : cr.germ_cands) germ_all.push_back(std::move(r));
         for (auto& r : cr.mos_cands)  mos_all.push_back(std::move(r));
         for (auto& r : cr.sv_cands)   sv_all.push_back(std::move(r));
+        cr = ChunkResult{};
     }
+    results.clear();
+    results.shrink_to_fit();
     total_cov_bases = std::max<int64_t>(1000, total_cov_bases);
 
-    // Spatial paralog-cluster filter on mosaic candidates:
-    // True somatic mosaics are spatially dispersed, whereas mismapped segmental duplications/paralogs
-    // produce tightly clustered low-VAF candidates within 500 bp!
     std::sort(mos_all.begin(), mos_all.end(), [](const VcfRecord& a, const VcfRecord& b) {
         if (a.tid != b.tid) return a.tid < b.tid;
         return a.pos0 < b.pos0;
     });
-    std::vector<VcfRecord> mos_clean;
-    mos_clean.reserve(mos_all.size());
-    for (size_t i = 0; i < mos_all.size(); ++i) {
-        int nbrs = 0;
-        for (size_t j = i; j > 0 && mos_all[j - 1].tid == mos_all[i].tid && (mos_all[i].pos0 - mos_all[j - 1].pos0) <= 500; --j) ++nbrs;
-        for (size_t j = i + 1; j < mos_all.size() && mos_all[j].tid == mos_all[i].tid && (mos_all[j].pos0 - mos_all[i].pos0) <= 500; ++j) ++nbrs;
-        if (nbrs < 2) mos_clean.push_back(mos_all[i]);
-    }
 
     auto extract_lbfs = [](const std::vector<VcfRecord>& v) {
         std::vector<double> out; out.reserve(v.size());
@@ -1544,7 +1677,7 @@ inline CollectedCalls collect_chiasm_calls(const CallConfig& cfg) {
 
     auto snp_gate   = CalibrationGate::fit(extract_lbfs(snp_all),   total_cov_bases, 1e-3, 1e-7);
     auto indel_gate = CalibrationGate::fit(extract_lbfs(indel_all), total_cov_bases, 1e-3, 1e-7);
-    auto mos_gate   = CalibrationGate::fit(extract_lbfs(mos_clean), total_cov_bases, 1e-3, 1e-7);
+    auto mos_gate   = CalibrationGate::fit(extract_lbfs(mos_all), total_cov_bases, 1e-3, 1e-7);
     int64_t n_sv_comp = std::max<int64_t>(500, total_cov_bases / 200);
     auto sv_gate    = CalibrationGate::fit(extract_lbfs(sv_all),    n_sv_comp, 1e-3, 1e-6);
 
@@ -1561,7 +1694,7 @@ inline CollectedCalls collect_chiasm_calls(const CallConfig& cfg) {
     }
 
     // Strict genome-scale FWER floor for mosaic calling (prevents residual paralog leakage on real WGS)
-    double mos_fwer_bar = std::max(16.0, std::log(static_cast<double>(total_cov_bases)) + 5.0);
+    double mos_fwer_bar = std::max(16.0, std::log(static_cast<double>(total_cov_bases)) + std::log(1.0 / 1e-3));
 
     std::vector<VcfRecord> final_calls;
     for (auto& r : snp_all) {
@@ -1583,17 +1716,10 @@ inline CollectedCalls collect_chiasm_calls(const CallConfig& cfg) {
     // Symmetric gate-independent rule for sub-22% SNP candidates:
     // Emit as MOSAIC if spatially dispersed AND passing mos_gate; otherwise evaluate uniformly
     // under the diploid germline snp_gate (zero dependence on whether mos_gate opened globally!).
-    std::vector<uint8_t> mos_spatially_clean(mos_all.size(), 0);
-    for (size_t i = 0; i < mos_all.size(); ++i) {
-        int nbrs = 0;
-        for (size_t j = i; j > 0 && mos_all[j - 1].tid == mos_all[i].tid && (mos_all[i].pos0 - mos_all[j - 1].pos0) <= 500; --j) ++nbrs;
-        for (size_t j = i + 1; j < mos_all.size() && mos_all[j].tid == mos_all[i].tid && (mos_all[j].pos0 - mos_all[i].pos0) <= 500; ++j) ++nbrs;
-        if (nbrs < 2) mos_spatially_clean[i] = 1;
-    }
     for (size_t i = 0; i < mos_all.size(); ++i) {
         auto& r = mos_all[i];
         double mq = mos_gate.phred_qual(r.log_bf_net);
-        if (mos_spatially_clean[i] && mos_gate.gate_open && mq >= 25.0 && r.log_bf_net >= mos_fwer_bar) {
+        if (mos_gate.gate_open && mq >= 25.0 && r.log_bf_net >= mos_fwer_bar) {
             r.qual = mq;
             r.gq = std::min(r.gq, std::clamp(static_cast<int>(std::floor(r.qual)), 0, 99));
             r.filter = "PASS";
@@ -1631,6 +1757,10 @@ inline CollectedCalls collect_chiasm_calls(const CallConfig& cfg) {
         }
     }
 
+    snp_all.clear(); snp_all.shrink_to_fit();
+    indel_all.clear(); indel_all.shrink_to_fit();
+    mos_all.clear(); mos_all.shrink_to_fit();
+    sv_all.clear(); sv_all.shrink_to_fit();
     std::sort(final_calls.begin(), final_calls.end(), [](const VcfRecord& a, const VcfRecord& b) {
         if (a.tid != b.tid) return a.tid < b.tid;
         if (a.pos0 != b.pos0) return a.pos0 < b.pos0;
@@ -1657,7 +1787,7 @@ inline int run_chiasm_call(const CallConfig& cfg) {
     std::ofstream ofs(cfg.out_vcf);
     if (!ofs) throw std::runtime_error("Cannot open output VCF: " + cfg.out_vcf);
     ofs << "##fileformat=VCFv4.3\n";
-    ofs << "##source=CHIASM-v1.3.0\n";
+    ofs << "##source=CHIASM-v1.4.0\n";
     for (const auto& c : contigs) {
         ofs << "##contig=<ID=" << c.first << ",length=" << c.second << ">\n";
     }

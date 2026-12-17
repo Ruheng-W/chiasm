@@ -25,6 +25,8 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <queue>
+#include <cstdio>
 #include <zlib.h>
 #include <htslib/sam.h>
 #include <htslib/faidx.h>
@@ -222,6 +224,130 @@ static inline std::vector<QuerySeq> load_query_sequences(const std::string& path
 }
 
 // =============================================================================
+
+struct StreamingQueryReader {
+    std::string path;
+    bool is_sam = false;
+    bool eof_reached = false;
+    bool header_checked = false;
+    SamFileLocalPtr sam_fp;
+    BamHdrLocalPtr sam_hdr;
+    Bam1LocalPtr sam_b;
+    GzFilePtr gz;
+    std::vector<char> buf;
+    std::string pending_line;
+    bool has_pending = false;
+
+    explicit StreamingQueryReader(const std::string& p) : path(p), buf(65536) {
+        is_sam = is_bam_or_sam_file(path);
+        if (is_sam) {
+            sam_fp.reset(sam_open(path.c_str(), "r"));
+            if (!sam_fp) throw std::runtime_error("Cannot open BAM/uBAM input: " + path);
+            sam_hdr.reset(sam_hdr_read(sam_fp.get()));
+            if (!sam_hdr) throw std::runtime_error("Cannot read BAM/uBAM header: " + path);
+            sam_b.reset(bam_init1());
+        } else {
+            gz.reset(gzopen(path.c_str(), "rb"));
+            if (!gz) throw std::runtime_error("Cannot open query sequence file: " + path);
+            gzbuffer(gz.get(), 1 << 20);
+        }
+    }
+
+    size_t next_batch(std::vector<QuerySeq>& out, size_t max_bases) {
+        out.clear();
+        if (eof_reached) return 0;
+        size_t tot_bases = 0;
+
+        if (is_sam) {
+            int rc = 0;
+            while (tot_bases < max_bases && (rc = sam_read1(sam_fp.get(), sam_hdr.get(), sam_b.get())) >= 0) {
+                if (sam_b->core.flag & (BAM_FSECONDARY | BAM_FSUPPLEMENTARY)) continue;
+                int32_t l_seq = sam_b->core.l_qseq;
+                if (l_seq <= 0) continue;
+                QuerySeq qs;
+                qs.name = bam_get_qname(sam_b.get());
+                qs.seq.resize((size_t)l_seq);
+                uint8_t* bseq = bam_get_seq(sam_b.get());
+                for (int32_t i = 0; i < l_seq; ++i) qs.seq[(size_t)i] = seq_nt16_str[bam_seqi(bseq, i)];
+                uint8_t* bqual = bam_get_qual(sam_b.get());
+                if (bqual[0] != 0xFFu) {
+                    qs.qual.resize((size_t)l_seq);
+                    for (int32_t i = 0; i < l_seq; ++i) {
+                        uint8_t qv = bqual[i] > 93 ? 93 : bqual[i];
+                        qs.qual[(size_t)i] = (char)(qv + 33);
+                    }
+                }
+                if ((sam_b->core.flag & BAM_FREVERSE) && !(sam_b->core.flag & BAM_FUNMAP)) {
+                    qs.seq = revcomp_seq(qs.seq);
+                    if (!qs.qual.empty()) std::reverse(qs.qual.begin(), qs.qual.end());
+                }
+                tot_bases += qs.seq.size();
+                out.push_back(std::move(qs));
+            }
+            if (rc < -1) throw std::runtime_error("Corrupt or truncated BAM/uBAM stream: " + path);
+            if (rc == -1) eof_reached = true;
+            return out.size();
+        }
+
+        std::string line;
+        while (tot_bases < max_bases) {
+            if (has_pending) {
+                line = std::move(pending_line);
+                has_pending = false;
+            } else {
+                if (!gz_readline_fast(gz.get(), line, buf)) {
+                    eof_reached = true;
+                    check_gz_eof(gz, path);
+                    break;
+                }
+            }
+            if (line.empty()) continue;
+            if (line[0] == '@') {
+                std::string seq, plus, qual;
+                if (!gz_readline_fast(gz.get(), seq, buf) ||
+                    !gz_readline_fast(gz.get(), plus, buf) ||
+                    !gz_readline_fast(gz.get(), qual, buf)) {
+                    eof_reached = true;
+                    check_gz_eof(gz, path);
+                    break;
+                }
+                if (seq.empty()) continue;
+                QuerySeq qs;
+                size_t sp = line.find_first_of(" \t", 1);
+                qs.name = (sp == std::string::npos) ? line.substr(1) : line.substr(1, sp - 1);
+                for (char& c : seq) c = upper_nt(c);
+                qs.seq = std::move(seq);
+                if (qual.size() == qs.seq.size()) qs.qual = std::move(qual);
+                tot_bases += qs.seq.size();
+                out.push_back(std::move(qs));
+            } else if (line[0] == '>') {
+                QuerySeq cur;
+                size_t sp = line.find_first_of(" \t", 1);
+                cur.name = (sp == std::string::npos) ? line.substr(1) : line.substr(1, sp - 1);
+                while (gz_readline_fast(gz.get(), line, buf)) {
+                    if (line.empty()) continue;
+                    if (line[0] == '>') {
+                        pending_line = std::move(line);
+                        has_pending = true;
+                        break;
+                    }
+                    for (char c : line) cur.seq.push_back(upper_nt(c));
+                }
+                if (!has_pending) {
+                    eof_reached = true;
+                    check_gz_eof(gz, path);
+                }
+                if (!cur.seq.empty()) {
+                    tot_bases += cur.seq.size();
+                    out.push_back(std::move(cur));
+                }
+                if (eof_reached) break;
+            }
+        }
+        return out.size();
+    }
+};
+
 // Canonical (w=10, k=19) Minimizer Extraction in O(L) with Monotonic Deque
 // =============================================================================
 static constexpr int MM_K = 19;
@@ -476,6 +602,15 @@ static inline std::vector<Chain> chain_query(
     std::vector<Minimizer> qmms;
     extract_minimizers(qseq, qmms);
     if (qmms.empty()) return out;
+    constexpr size_t MAX_Q_MINIMIZERS = 1000000ULL;
+    if (qmms.size() > MAX_Q_MINIMIZERS) {
+        size_t stride = (qmms.size() + MAX_Q_MINIMIZERS - 1) / MAX_Q_MINIMIZERS;
+        std::vector<Minimizer> thinned;
+        thinned.reserve(qmms.size() / stride + 2);
+        for (size_t i = 0; i < qmms.size(); i += stride) thinned.push_back(qmms[i]);
+        if (thinned.back().pos != qmms.back().pos) thinned.push_back(qmms.back());
+        qmms.swap(thinned);
+    }
 
     std::vector<Anchor> ancs;
     ancs.reserve(qmms.size() * 2);
@@ -1222,18 +1357,16 @@ static inline BuiltAln materialize_chain(
     left_normalize_cigar(q_aligned, rseq, aln.pos, aln.cigar);
     int64_t qp = 0, rp = aln.pos;
     int32_t nm = 0, as_sc = 0;
-    int64_t aligned_m = 0, n_sub_mm = 0;
     for (uint32_t cop : aln.cigar) {
         uint32_t op = cop & 0xFu, len = cop >> 4;
         if (op == BAM_CSOFT_CLIP) { qp += len; }
         else if (op == BAM_CMATCH) {
             for (uint32_t k = 0; k < len; ++k) {
                 if (qp + k < (int64_t)q_aligned.size() && rp + k < (int64_t)rseq.size()) {
-                    ++aligned_m;
                     if (q_aligned[(size_t)(qp + k)] == rseq[(size_t)(rp + k)]) {
                         as_sc += SC_MATCH;
                     } else {
-                        ++nm; ++n_sub_mm; as_sc += SC_MISMATCH;
+                        ++nm; as_sc += SC_MISMATCH;
                     }
                 }
             }
@@ -1250,14 +1383,7 @@ static inline BuiltAln materialize_chain(
     }
     aln.nm = nm;
     aln.as_score = as_sc;
-    // Continuous divergence attenuation for diverged paralogous alignments
-    if (aligned_m > 200) {
-        double sub_rate = (double)n_sub_mm / (double)aligned_m;
-        if (sub_rate > 0.025) {
-            double pen = std::exp(-40.0 * (sub_rate - 0.025));
-            aln.mapq = (uint8_t)std::clamp((int)std::llround((double)aln.mapq * pen), 0, 60);
-        }
-    }
+    // MAPQ comes strictly from alignment-score separation against competing chains (never penalizing raw read error rate!)
     return aln;
 }
 
@@ -1303,175 +1429,278 @@ inline AlignStats native_align_to_bam(
         idx_ptr = &local_idx;
     }
 
-    auto queries = load_query_sequences(query_path);
-    AlignStats stats;
-    stats.n_queries = queries.size();
+    BamHdrLocalPtr hdr(sam_hdr_init());
+    if (!hdr) throw std::runtime_error("sam_hdr_init failed");
+    sam_hdr_add_line(hdr.get(), "HD", "VN", "1.6", "SO", "coordinate", nullptr);
+    size_t max_ref_contig = 0;
+    for (const auto& r : idx_ptr->refs) {
+        if (r.seq.size() > max_ref_contig) max_ref_contig = r.seq.size();
+        std::string slen = std::to_string(r.seq.size());
+        sam_hdr_add_line(hdr.get(), "SQ", "SN", r.name.c_str(), "LN", slen.c_str(), nullptr);
+    }
+    sam_hdr_add_line(hdr.get(), "RG", "ID", sample_name.c_str(), "SM", sample_name.c_str(), nullptr);
+    sam_hdr_add_line(hdr.get(), "PG", "ID", "chiasm-align", "PN", "chiasm-align", "VN", "1.4.0", nullptr);
 
-    std::vector<std::vector<BuiltAln>> per_q(queries.size());
-    std::exception_ptr worker_exc = nullptr;
-    std::atomic<bool> worker_failed{false};
-    #pragma omp parallel for num_threads(nt) schedule(dynamic, 8)
-    for (size_t qi = 0; qi < queries.size(); ++qi) {
-        if (worker_failed.load(std::memory_order_relaxed)) continue;
-        try {
-            const auto& qs = queries[qi];
-            auto chains = chain_query(*idx_ptr, qs.seq, is_assembly);
-            if (chains.empty()) continue;
-
-            std::string rc_seq;
-            std::string rc_qual;
-            bool has_rc = false;
-
-            auto& dst = per_q[qi];
-            dst.reserve(chains.size());
-            for (const auto& ch : chains) {
-                if (ch.is_rev && !has_rc) {
-                    rc_seq = revcomp_seq(qs.seq);
-                    rc_qual = qs.qual;
-                    if (!rc_qual.empty()) std::reverse(rc_qual.begin(), rc_qual.end());
-                    has_rc = true;
+    auto write_alns_to_bam = [&](const std::string& bam_dest, const std::vector<BuiltAln>& alns) {
+        SamFileLocalPtr fp(sam_open(bam_dest.c_str(), "wb"));
+        if (!fp) throw std::runtime_error("Cannot open output BAM for writing: " + bam_dest);
+        hts_set_threads(fp.get(), std::min(8, nt));
+        if (sam_hdr_write(fp.get(), hdr.get()) < 0) {
+            throw std::runtime_error("Failed writing BAM header: " + bam_dest);
+        }
+        Bam1LocalPtr b(bam_init1());
+        std::vector<uint8_t> qbuf;
+        for (const auto& a : alns) {
+            const char* qual_ptr = nullptr;
+            if (a.qual.size() == a.seq.size()) {
+                qbuf.resize(a.qual.size());
+                for (size_t i = 0; i < a.qual.size(); ++i) {
+                    int qv = (int)(unsigned char)a.qual[i] - 33;
+                    qbuf[i] = (uint8_t)std::clamp(qv, 0, 93);
                 }
-                BuiltAln ba = materialize_chain(
-                    *idx_ptr, qs,
-                    ch.is_rev ? rc_seq : qs.seq,
-                    ch.is_rev ? rc_qual : qs.qual,
-                    ch);
-                // Unified base-level AS comparison against the top overlapping competing chain (paralog disambiguation)
-                if (!ch.comp_anchors.empty()) {
-                    Chain c2;
-                    c2.tid = ch.comp_tid;
-                    c2.is_rev = ch.comp_is_rev;
-                    c2.score = ch.comp_score;
-                    c2.anchors = ch.comp_anchors;
-                    c2.mapq = ch.mapq;
-                    c2.is_primary = ch.is_primary;
-                    if (c2.is_rev && !has_rc) {
+                qual_ptr = reinterpret_cast<const char*>(qbuf.data());
+            }
+            if (bam_set1(b.get(), a.qname.size(), a.qname.c_str(), a.flag, (int32_t)a.tid, a.pos, a.mapq,
+                         a.cigar.size(), a.cigar.data(), -1, -1, 0,
+                         a.seq.size(), a.seq.c_str(), qual_ptr, 0) < 0) {
+                throw std::runtime_error("bam_set1 failed for " + a.qname);
+            }
+            int32_t nm_v = a.nm;
+            int32_t as_v = a.as_score;
+            bam_aux_append(b.get(), "NM", 'i', 4, reinterpret_cast<const uint8_t*>(&nm_v));
+            bam_aux_append(b.get(), "AS", 'i', 4, reinterpret_cast<const uint8_t*>(&as_v));
+            bam_aux_append(b.get(), "RG", 'Z', (int)(sample_name.size() + 1), reinterpret_cast<const uint8_t*>(sample_name.c_str()));
+            if (hp_tag > 0) {
+                int32_t hp_v = hp_tag;
+                bam_aux_append(b.get(), "HP", 'i', 4, reinterpret_cast<const uint8_t*>(&hp_v));
+            }
+            if (!a.sa_tag.empty()) {
+                bam_aux_append(b.get(), "SA", 'Z', (int)(a.sa_tag.size() + 1), reinterpret_cast<const uint8_t*>(a.sa_tag.c_str()));
+            }
+            if (sam_write1(fp.get(), hdr.get(), b.get()) < 0) {
+                throw std::runtime_error("sam_write1 failed for " + a.qname);
+            }
+        }
+        b.reset();
+        if (sam_close(fp.release()) != 0) {
+            throw std::runtime_error("sam_close failed while finalizing BAM: " + bam_dest);
+        }
+    };
+
+    struct TempCleanup {
+        std::vector<std::string> files;
+        ~TempCleanup() { for (const auto& f : files) std::remove(f.c_str()); }
+    } tmp_guard;
+
+    // Stream queries in bounded 64 Mb batches (~256 MB peak per batch regardless of WGS coverage!)
+    constexpr size_t BATCH_MAX_BASES = 64ULL << 20;
+    StreamingQueryReader reader(query_path);
+    AlignStats stats;
+    std::vector<QuerySeq> queries;
+    std::vector<BuiltAln> batch_alns;
+    int part_idx = 0;
+
+    while (reader.next_batch(queries, BATCH_MAX_BASES) > 0) {
+        stats.n_queries += queries.size();
+        std::vector<std::vector<BuiltAln>> per_q(queries.size());
+        std::exception_ptr worker_exc = nullptr;
+        std::atomic<bool> worker_failed{false};
+
+        #pragma omp parallel for num_threads(nt) schedule(dynamic, 4)
+        for (size_t qi = 0; qi < queries.size(); ++qi) {
+            if (worker_failed.load(std::memory_order_relaxed)) continue;
+            try {
+                const auto& qs = queries[qi];
+                auto chains = chain_query(*idx_ptr, qs.seq, is_assembly);
+                if (chains.empty()) continue;
+
+                std::string rc_seq, rc_qual;
+                bool has_rc = false;
+
+                auto& dst = per_q[qi];
+                dst.reserve(chains.size());
+                for (const auto& ch : chains) {
+                    if (ch.is_rev && !has_rc) {
                         rc_seq = revcomp_seq(qs.seq);
                         rc_qual = qs.qual;
                         if (!rc_qual.empty()) std::reverse(rc_qual.begin(), rc_qual.end());
                         has_rc = true;
                     }
-                    BuiltAln ba2 = materialize_chain(
+                    BuiltAln ba = materialize_chain(
                         *idx_ptr, qs,
-                        c2.is_rev ? rc_seq : qs.seq,
-                        c2.is_rev ? rc_qual : qs.qual,
-                        c2);
-                    int32_t as1 = ba.as_score, as2 = ba2.as_score;
-                    if (as2 > as1) {
-                        std::swap(ba, ba2);
-                        std::swap(as1, as2);
+                        ch.is_rev ? rc_seq : qs.seq,
+                        ch.is_rev ? rc_qual : qs.qual,
+                        ch);
+                    if (!ch.comp_anchors.empty()) {
+                        Chain c2;
+                        c2.tid = ch.comp_tid;
+                        c2.is_rev = ch.comp_is_rev;
+                        c2.score = ch.comp_score;
+                        c2.anchors = ch.comp_anchors;
+                        c2.mapq = ch.mapq;
+                        c2.is_primary = ch.is_primary;
+                        if (c2.is_rev && !has_rc) {
+                            rc_seq = revcomp_seq(qs.seq);
+                            rc_qual = qs.qual;
+                            if (!rc_qual.empty()) std::reverse(rc_qual.begin(), rc_qual.end());
+                            has_rc = true;
+                        }
+                        BuiltAln ba2 = materialize_chain(
+                            *idx_ptr, qs,
+                            c2.is_rev ? rc_seq : qs.seq,
+                            c2.is_rev ? rc_qual : qs.qual,
+                            c2);
+                        int32_t as1 = ba.as_score, as2 = ba2.as_score;
+                        if (as2 > as1) {
+                            std::swap(ba, ba2);
+                            std::swap(as1, as2);
+                        }
+                        double diff_as = std::max(0.0, (double)(as1 - as2));
+                        int mq_as = (int)std::llround(std::min(60.0, diff_as * 1.204));
+                        ba.mapq = std::min<uint8_t>(ba.mapq, (uint8_t)std::clamp(mq_as, 0, 60));
                     }
-                    // Approximate Phred mapping quality from score separation under unified scoring (lambda ~ ln(4)/|MISMATCH-MATCH| = 0.277 -> 10*lambda/ln(10) ~ 1.20)
-                    double diff_as = std::max(0.0, (double)(as1 - as2));
-                    int mq_as = (int)std::llround(std::min(60.0, diff_as * 1.204));
-                    ba.mapq = std::min<uint8_t>(ba.mapq, (uint8_t)std::clamp(mq_as, 0, 60));
+                    dst.push_back(std::move(ba));
                 }
-                dst.push_back(std::move(ba));
-            }
 
-            if (dst.size() >= 2) {
-                std::vector<std::string> sa_entries(dst.size());
-                for (size_t k = 0; k < dst.size(); ++k) {
-                    const auto& a = dst[k];
-                    char strand_c = (a.flag & BAM_FREVERSE) ? '-' : '+';
-                    sa_entries[k] = idx_ptr->refs[a.tid].name + "," + std::to_string(a.pos + 1) + "," +
-                                    std::string(1, strand_c) + "," + format_cigar_str(a.cigar) + "," +
-                                    std::to_string((int)a.mapq) + "," + std::to_string(a.nm) + ";";
+                if (dst.size() >= 2) {
+                    std::vector<std::string> sa_entries(dst.size());
+                    for (size_t k = 0; k < dst.size(); ++k) {
+                        const auto& a = dst[k];
+                        char strand_c = (a.flag & BAM_FREVERSE) ? '-' : '+';
+                        sa_entries[k] = idx_ptr->refs[a.tid].name + "," + std::to_string(a.pos + 1) + "," +
+                                        std::string(1, strand_c) + "," + format_cigar_str(a.cigar) + "," +
+                                        std::to_string((int)a.mapq) + "," + std::to_string(a.nm) + ";";
+                    }
+                    for (size_t k = 0; k < dst.size(); ++k) {
+                        std::string sa;
+                        for (size_t m = 0; m < dst.size(); ++m) if (m != k) sa += sa_entries[m];
+                        dst[k].sa_tag = std::move(sa);
+                    }
                 }
-                for (size_t k = 0; k < dst.size(); ++k) {
-                    std::string sa;
-                    for (size_t m = 0; m < dst.size(); ++m) if (m != k) sa += sa_entries[m];
-                    dst[k].sa_tag = std::move(sa);
+            } catch (...) {
+                #pragma omp critical
+                {
+                    if (!worker_exc) { worker_exc = std::current_exception(); worker_failed.store(true, std::memory_order_relaxed); }
                 }
             }
-        } catch (...) {
-            #pragma omp critical
-            {
-                if (!worker_exc) { worker_exc = std::current_exception(); worker_failed.store(true, std::memory_order_relaxed); }
+        }
+        if (worker_exc) std::rethrow_exception(worker_exc);
+
+        batch_alns.clear();
+        for (auto& v : per_q) {
+            if (!v.empty()) ++stats.n_mapped;
+            for (auto& a : v) {
+                if (a.flag & BAM_FSUPPLEMENTARY) ++stats.n_supplementary;
+                else ++stats.n_primary;
+                batch_alns.push_back(std::move(a));
             }
+            v.clear();
         }
-    }
-    if (worker_exc) std::rethrow_exception(worker_exc);
+        queries.clear();
 
-    std::vector<BuiltAln> all_alns;
-    for (auto& v : per_q) {
-        if (!v.empty()) ++stats.n_mapped;
-        for (auto& a : v) {
-            if (a.flag & BAM_FSUPPLEMENTARY) ++stats.n_supplementary;
-            else ++stats.n_primary;
-            all_alns.push_back(std::move(a));
+        std::sort(batch_alns.begin(), batch_alns.end(), [](const BuiltAln& a, const BuiltAln& b) {
+            if (a.tid != b.tid) return a.tid < b.tid;
+            if (a.pos != b.pos) return a.pos < b.pos;
+            if (a.qname != b.qname) return a.qname < b.qname;
+            if (a.flag != b.flag) return a.flag < b.flag;
+            if (a.as_score != b.as_score) return a.as_score > b.as_score;
+            return a.cigar < b.cigar;
+        });
+
+        // Fast path: entire input fit in one batch -> write directly to out_bam with zero temp spill!
+        if (reader.eof_reached && part_idx == 0) {
+            write_alns_to_bam(out_bam, batch_alns);
+            batch_alns.clear();
+            batch_alns.shrink_to_fit();
+            break;
         }
-        v.clear();
-    }
-    queries.clear();
-    queries.shrink_to_fit();
 
-    std::sort(all_alns.begin(), all_alns.end(), [](const BuiltAln& a, const BuiltAln& b) {
-        if (a.tid != b.tid) return a.tid < b.tid;
-        if (a.pos != b.pos) return a.pos < b.pos;
-        if (a.qname != b.qname) return a.qname < b.qname;
-        if (a.flag != b.flag) return a.flag < b.flag;
-        if (a.as_score != b.as_score) return a.as_score > b.as_score;
-        return a.cigar < b.cigar;
-    });
-
-    BamHdrLocalPtr hdr(sam_hdr_init());
-    if (!hdr) throw std::runtime_error("sam_hdr_init failed");
-    sam_hdr_add_line(hdr.get(), "HD", "VN", "1.6", "SO", "coordinate", nullptr);
-    for (const auto& r : idx_ptr->refs) {
-        std::string slen = std::to_string(r.seq.size());
-        sam_hdr_add_line(hdr.get(), "SQ", "SN", r.name.c_str(), "LN", slen.c_str(), nullptr);
-    }
-    sam_hdr_add_line(hdr.get(), "RG", "ID", sample_name.c_str(), "SM", sample_name.c_str(), nullptr);
-    sam_hdr_add_line(hdr.get(), "PG", "ID", "chiasm-align", "PN", "chiasm-align", "VN", "1.3.0", nullptr);
-
-    SamFileLocalPtr fp(sam_open(out_bam.c_str(), "wb"));
-    if (!fp) throw std::runtime_error("Cannot open output BAM for writing: " + out_bam);
-    hts_set_threads(fp.get(), std::min(8, nt));
-    if (sam_hdr_write(fp.get(), hdr.get()) < 0) {
-        throw std::runtime_error("Failed writing BAM header: " + out_bam);
+        std::string part_path = out_bam + ".part_" + std::to_string(part_idx++) + ".bam";
+        tmp_guard.files.push_back(part_path);
+        write_alns_to_bam(part_path, batch_alns);
+        batch_alns.clear();
+        batch_alns.shrink_to_fit();
     }
 
-    Bam1LocalPtr b(bam_init1());
-    std::vector<uint8_t> qbuf;
-    for (const auto& a : all_alns) {
-        const char* qual_ptr = nullptr;
-        if (a.qual.size() == a.seq.size()) {
-            qbuf.resize(a.qual.size());
-            for (size_t i = 0; i < a.qual.size(); ++i) {
-                int qv = (int)(unsigned char)a.qual[i] - 33;
-                qbuf[i] = (uint8_t)std::clamp(qv, 0, 93);
+    // Handle empty input (0 queries) cleanly
+    if (stats.n_queries == 0 && tmp_guard.files.empty()) {
+        write_alns_to_bam(out_bam, batch_alns);
+    }
+
+    // Multi-pass bounded-fanin (<= 64 open FDs) external k-way streaming BAM merge
+    if (!tmp_guard.files.empty()) {
+        auto merge_group = [&](const std::vector<std::string>& inputs, const std::string& dest_bam) {
+            size_t K = inputs.size();
+            std::vector<SamFileLocalPtr> rfps(K);
+            std::vector<BamHdrLocalPtr> rhdrs(K);
+            std::vector<Bam1LocalPtr> rrecs(K);
+            std::vector<bool> rvalid(K, false);
+            for (size_t k = 0; k < K; ++k) {
+                rfps[k].reset(sam_open(inputs[k].c_str(), "rb"));
+                if (!rfps[k]) throw std::runtime_error("Cannot open spilled BAM run: " + inputs[k]);
+                rhdrs[k].reset(sam_hdr_read(rfps[k].get()));
+                rrecs[k].reset(bam_init1());
+                int rc = sam_read1(rfps[k].get(), rhdrs[k].get(), rrecs[k].get());
+                if (rc < -1) throw std::runtime_error("Corrupt spilled BAM run: " + inputs[k]);
+                rvalid[k] = (rc >= 0);
             }
-            qual_ptr = reinterpret_cast<const char*>(qbuf.data());
+            auto cmp_idx = [&](size_t i, size_t j) {
+                const bam1_t* a = rrecs[i].get();
+                const bam1_t* b = rrecs[j].get();
+                if (a->core.tid != b->core.tid) return a->core.tid > b->core.tid;
+                if (a->core.pos != b->core.pos) return a->core.pos > b->core.pos;
+                int qc = std::strcmp(bam_get_qname(a), bam_get_qname(b));
+                if (qc != 0) return qc > 0;
+                if (a->core.flag != b->core.flag) return a->core.flag > b->core.flag;
+                return i > j;
+            };
+            std::priority_queue<size_t, std::vector<size_t>, decltype(cmp_idx)> pq(cmp_idx);
+            for (size_t k = 0; k < K; ++k) if (rvalid[k]) pq.push(k);
+            SamFileLocalPtr ofp(sam_open(dest_bam.c_str(), "wb"));
+            if (!ofp) throw std::runtime_error("Cannot open output BAM for k-way merge: " + dest_bam);
+            hts_set_threads(ofp.get(), std::min(8, nt));
+            if (sam_hdr_write(ofp.get(), hdr.get()) < 0) {
+                throw std::runtime_error("Failed writing merged BAM header: " + dest_bam);
+            }
+            while (!pq.empty()) {
+                size_t k = pq.top();
+                pq.pop();
+                if (sam_write1(ofp.get(), hdr.get(), rrecs[k].get()) < 0) {
+                    throw std::runtime_error("Failed writing merged BAM record to: " + dest_bam);
+                }
+                int rc = sam_read1(rfps[k].get(), rhdrs[k].get(), rrecs[k].get());
+                if (rc < -1) throw std::runtime_error("Corrupt spilled BAM during k-way merge: " + inputs[k]);
+                if (rc >= 0) pq.push(k);
+            }
+            if (sam_close(ofp.release()) != 0) {
+                throw std::runtime_error("sam_close failed while finalizing merged BAM: " + dest_bam);
+            }
+        };
+
+        constexpr size_t MAX_MERGE_FANIN = 64;
+        std::vector<std::string> cur_runs = tmp_guard.files;
+        int merge_pass = 0;
+        while (cur_runs.size() > MAX_MERGE_FANIN) {
+            std::vector<std::string> next_runs;
+            for (size_t off = 0; off < cur_runs.size(); off += MAX_MERGE_FANIN) {
+                size_t cnt = std::min(MAX_MERGE_FANIN, cur_runs.size() - off);
+                std::vector<std::string> grp(cur_runs.begin() + (ptrdiff_t)off, cur_runs.begin() + (ptrdiff_t)(off + cnt));
+                std::string mid_path = out_bam + ".m" + std::to_string(merge_pass) + "_" + std::to_string(off) + ".bam";
+                tmp_guard.files.push_back(mid_path);
+                merge_group(grp, mid_path);
+                for (const auto& f : grp) std::remove(f.c_str());
+                next_runs.push_back(mid_path);
+            }
+            cur_runs.swap(next_runs);
+            ++merge_pass;
         }
-        if (bam_set1(b.get(), a.qname.size(), a.qname.c_str(), a.flag, (int32_t)a.tid, a.pos, a.mapq,
-                     a.cigar.size(), a.cigar.data(), -1, -1, 0,
-                     a.seq.size(), a.seq.c_str(), qual_ptr, 0) < 0) {
-            throw std::runtime_error("bam_set1 failed for " + a.qname);
-        }
-        int32_t nm_v = a.nm;
-        int32_t as_v = a.as_score;
-        bam_aux_append(b.get(), "NM", 'i', 4, reinterpret_cast<const uint8_t*>(&nm_v));
-        bam_aux_append(b.get(), "AS", 'i', 4, reinterpret_cast<const uint8_t*>(&as_v));
-        bam_aux_append(b.get(), "RG", 'Z', (int)(sample_name.size() + 1), reinterpret_cast<const uint8_t*>(sample_name.c_str()));
-        if (hp_tag > 0) {
-            int32_t hp_v = hp_tag;
-            bam_aux_append(b.get(), "HP", 'i', 4, reinterpret_cast<const uint8_t*>(&hp_v));
-        }
-        if (!a.sa_tag.empty()) {
-            bam_aux_append(b.get(), "SA", 'Z', (int)(a.sa_tag.size() + 1), reinterpret_cast<const uint8_t*>(a.sa_tag.c_str()));
-        }
-        if (sam_write1(fp.get(), hdr.get(), b.get()) < 0) {
-            throw std::runtime_error("sam_write1 failed for " + a.qname);
-        }
-    }
-    b.reset();
-    if (sam_close(fp.release()) != 0) {
-        throw std::runtime_error("sam_close failed while finalizing BAM: " + out_bam);
+        merge_group(cur_runs, out_bam);
     }
     hdr.reset();
 
-    if (sam_index_build3(out_bam.c_str(), nullptr, 0, std::min(8, nt)) < 0) {
+    // Auto-select CSI (min_shift=14) for contigs > 512 Mb, standard BAI (min_shift=0) otherwise
+    int idx_shift = (max_ref_contig > 512000000ULL) ? 14 : 0;
+    if (sam_index_build3(out_bam.c_str(), nullptr, idx_shift, std::min(8, nt)) < 0) {
         throw std::runtime_error("sam_index_build3 failed for " + out_bam);
     }
 

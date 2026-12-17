@@ -546,6 +546,7 @@ static inline std::vector<SampleGL> genotype_candidates_on_bam(
                 std::vector<uint8_t> qual;
                 std::vector<uint32_t> cigar;
                 std::string sa_tag;
+                CigarIndex cidx;
             };
             std::vector<LocalRead> lreads;
             HtsItrPtr it(sam_itr_queryi(idx.get(), btid, ch.r_beg, ch.r_end));
@@ -575,6 +576,7 @@ static inline std::vector<SampleGL> genotype_candidates_on_bam(
                     const char* s = bam_aux2Z(sa);
                     if (s) lr.sa_tag = s;
                 }
+                lr.cidx.build(b.get());
                 lreads.push_back(std::move(lr));
             }
             if (rc < -1) throw std::runtime_error("Corrupt or truncated BAM during genotyping: " + bam_path);
@@ -600,9 +602,11 @@ static inline std::vector<SampleGL> genotype_candidates_on_bam(
                         const auto& lr = lreads[ri];
                         if (lr.pos > rv.pos0) break;
                         if (lr.is_supp || lr.end < rv.pos0 + vlen) continue;
-                        int64_t rp = lr.pos, qp = 0, q_at = -1;
+                        auto cp_seek = lr.cidx.lower_seek(rv.pos0);
+                        int64_t rp = cp_seek.rpos, qp = cp_seek.qpos, q_at = -1;
                         bool found = false, interrupted = false;
-                        for (uint32_t cop : lr.cigar) {
+                        for (size_t ci_k = (size_t)cp_seek.cig_k; ci_k < lr.cigar.size(); ++ci_k) {
+                            uint32_t cop = lr.cigar[ci_k];
                             uint32_t op = bam_cigar_op(cop), len = bam_cigar_oplen(cop);
                             if (op == BAM_CSOFT_CLIP || op == BAM_CINS) {
                                 if (op == BAM_CINS && rp > rv.pos0 && rp < rv.pos0 + vlen) interrupted = true;
@@ -777,18 +781,17 @@ static inline std::vector<SampleGL> genotype_candidates_on_bam(
                     e1 = cm.indel_err(1, tr_len, signed_len, pure_hp);
                     kap0 = cm.indel_kappa(0, tr_len, signed_len);
                     kap1 = cm.indel_kappa(1, tr_len, signed_len);
-                    // Exact caller.hpp:682-684 indel hom-error & read-truncation het-bias terms
-                    double geom_trunc = std::clamp(std::abs(signed_len) / std::max(100.0, cm.mean_rlen), 0.0, 0.15);
-                    e_hom_use = std::clamp(0.04 + 0.9 * (e0 + e1) + geom_trunc, 0.04, 0.30);
-                    het_bias_use = std::clamp(0.015 + 0.4 * geom_trunc, 0.015, 0.06);
+                    double p_slip_hp = pure_hp ? cm.hp_slip_rate(tr_len) : 0.0;
+                    e_hom_use = cm.indel_hom_err(e0, e1, p_slip_hp, signed_len);
+                    het_bias_use = cm.indel_het_bias(signed_len);
                 }
 
-                // ONE unified strand-factored diploid likelihood model across all of CHIASM (stats.hpp score_biallelic_locus):
-                // ll_00, ll_01, ll_11 all live on the exact same 2D strand-factored sample space (k0,n0) + (k1,n1)!
+                int s_ploidy = cm.ploidy_for(rv.chrom);
                 AlleleScore sc = score_biallelic_locus(
                     k0, n0, k1, n1, e0, kap0, e1, kap1,
                     cm.log_pi_art_ratio, 0.0, 0.0, CavityCounts{},
-                    e_hom_use, false, het_bias_use);
+                    e_hom_use, false, het_bias_use, false,
+                    cm.k_het_emp, cm.k_hom_emp, 7.0, s_ploidy);
 
                 gl.dp = n0 + n1;
                 gl.ad_alt = k0 + k1;
@@ -810,19 +813,24 @@ static inline std::vector<SampleGL> genotype_candidates_on_bam(
     return out;
 }
 
-static inline std::array<int, 3> lls_to_pl(const std::array<double, 3>& lls, int& best_g_out, int& gq_out) {
+static inline std::array<int, 3> lls_to_pl(const std::array<double, 3>& lls, int& best_g_out, int& gq_out, int ploidy = 2) {
     best_g_out = 0;
-    if (lls[1] > lls[best_g_out]) best_g_out = 1;
+    if (ploidy != 1 && lls[1] > lls[best_g_out]) best_g_out = 1;
     if (lls[2] > lls[best_g_out]) best_g_out = 2;
     double lmax = lls[best_g_out];
     std::array<int, 3> pl{};
     for (int g = 0; g < 3; ++g) {
-        pl[g] = std::clamp((int)std::llround(-10.0 * (lls[g] - lmax) / std::log(10.0)), 0, 999);
+        double raw = std::clamp(-10.0 * (lls[g] - lmax) / std::log(10.0), 0.0, 999.0);
+        pl[g] = static_cast<int>(std::llround(raw));
     }
-    pl[best_g_out] = 0; // Guarantee PL[GT] == 0 strictly!
-    auto spl = pl;
-    std::sort(spl.begin(), spl.end());
-    gq_out = std::clamp(spl[1], 0, 99);
+    pl[best_g_out] = 0;
+    if (ploidy == 1) {
+        gq_out = std::clamp(std::max(pl[0], pl[2]), 0, 99);
+    } else {
+        auto spl = pl;
+        std::sort(spl.begin(), spl.end());
+        gq_out = std::clamp(spl[1], 0, 99);
+    }
     return pl;
 }
 
@@ -945,6 +953,7 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
     };
     std::map<VarKey, RawVariant> small_map;
     std::vector<RawVariant> sv_list;
+    std::map<std::pair<int, int64_t>, std::vector<size_t>> sv_bins;
 
     auto add_candidate = [&](RawVariant rv) {
         if (!rv.is_sv) {
@@ -966,28 +975,32 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
                 }
             }
         } else {
-            for (auto& dst : sv_list) {
-                if (dst.tid != rv.tid || dst.svtype != rv.svtype) continue;
-                if (std::abs(dst.pos0 - rv.pos0) > 250) continue;
-                int la = std::max(1, std::abs(dst.svlen));
-                int lb = std::max(1, std::abs(rv.svlen));
-                if (std::min(la, lb) * 10 < std::max(la, lb) * 7) continue;
-                if (dst.alt[0] == '<' && !rv.alt.empty() && rv.alt[0] != '<') {
-                    dst.pos0 = rv.pos0;
-                    dst.ref = rv.ref;
-                    dst.alt = rv.alt;
-                    dst.svlen = rv.svlen;
-                    dst.end0 = rv.end0;
+            int64_t b0 = rv.pos0 / 500;
+            for (int64_t bk = b0 - 1; bk <= b0 + 1; ++bk) {
+                auto bit = sv_bins.find({rv.tid, bk});
+                if (bit == sv_bins.end()) continue;
+                for (size_t si : bit->second) {
+                    auto& dst = sv_list[si];
+                    if (dst.svtype != rv.svtype || std::abs(dst.pos0 - rv.pos0) > 250) continue;
+                    int la = std::max(1, std::abs(dst.svlen));
+                    int lb = std::max(1, std::abs(rv.svlen));
+                    if (std::min(la, lb) * 10 < std::max(la, lb) * 7) continue;
+                    if (dst.alt[0] == '<' && !rv.alt.empty() && rv.alt[0] != '<') {
+                        dst.pos0 = rv.pos0; dst.ref = rv.ref; dst.alt = rv.alt;
+                        dst.svlen = rv.svlen; dst.end0 = rv.end0;
+                    }
+                    dst.asm_h1 = dst.asm_h1 || rv.asm_h1;
+                    dst.asm_h2 = dst.asm_h2 || rv.asm_h2;
+                    if (dst.asm_ps_id < 0 && rv.asm_ps_id > 0) dst.asm_ps_id = rv.asm_ps_id;
+                    dst.from_proband_read = dst.from_proband_read || rv.from_proband_read;
+                    dst.from_parent_read = dst.from_parent_read || rv.from_parent_read;
+                    if (rv.read_log_bf > dst.read_log_bf) dst.read_log_bf = rv.read_log_bf;
+                    return;
                 }
-                dst.asm_h1 = dst.asm_h1 || rv.asm_h1;
-                dst.asm_h2 = dst.asm_h2 || rv.asm_h2;
-                if (dst.asm_ps_id < 0 && rv.asm_ps_id > 0) dst.asm_ps_id = rv.asm_ps_id;
-                dst.from_proband_read = dst.from_proband_read || rv.from_proband_read;
-                dst.from_parent_read = dst.from_parent_read || rv.from_parent_read;
-                if (rv.read_log_bf > dst.read_log_bf) dst.read_log_bf = rv.read_log_bf;
-                return;
             }
+            size_t new_si = sv_list.size();
             sv_list.push_back(std::move(rv));
+            sv_bins[{sv_list[new_si].tid, b0}].push_back(new_si);
         }
     };
 
@@ -1138,7 +1151,41 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
     constexpr double LOG_MU = -18.23836;
     constexpr double LOG_HALF = -0.693147;
     constexpr double LOG_1_MU = -1.2e-8;
-    const std::array<double, 3> LOG_PI_PAR = {std::log(0.64), std::log(0.32), std::log(0.04)};
+    std::array<double, 3> pi_par = {0.64, 0.32, 0.04};
+    if (has_mat || has_pat) {
+        for (int em_it = 0; em_it < 15; ++em_it) {
+            std::array<double, 3> cnt = {1.0, 0.5, 0.1};
+            double tot = 1.6;
+            size_t n_obs = 0;
+            auto accum_par = [&](const std::vector<SampleGL>& gls) {
+                for (size_t i = 0; i < gls.size(); ++i) {
+                    if (gls[i].dp < 8) continue;
+                    std::array<double, 3> lp = {
+                        gls[i].ll[0] + std::log(pi_par[0]),
+                        gls[i].ll[1] + std::log(pi_par[1]),
+                        gls[i].ll[2] + std::log(pi_par[2])
+                    };
+                    double lm = std::max({lp[0], lp[1], lp[2]});
+                    double w0 = std::exp(lp[0] - lm), w1 = std::exp(lp[1] - lm), w2 = std::exp(lp[2] - lm);
+                    double ws = w0 + w1 + w2;
+                    if (ws > 0.0) { cnt[0] += w0 / ws; cnt[1] += w1 / ws; cnt[2] += w2 / ws; tot += 1.0; ++n_obs; }
+                }
+            };
+            if (has_mat) accum_par(gl_mat);
+            if (has_pat) accum_par(gl_pat);
+            if (n_obs < 20) break;
+            double max_d = 0.0;
+            for (int g = 0; g < 3; ++g) {
+                double np = std::clamp(cnt[g] / tot, 0.005, 0.98);
+                max_d = std::max(max_d, std::abs(np - pi_par[g]));
+                pi_par[g] = np;
+            }
+            double s_p = pi_par[0] + pi_par[1] + pi_par[2];
+            for (int g = 0; g < 3; ++g) pi_par[g] /= s_p;
+            if (max_d < 1e-4) break;
+        }
+    }
+    const std::array<double, 3> LOG_PI_PAR = {std::log(pi_par[0]), std::log(pi_par[1]), std::log(pi_par[2])};
 
     auto log_trans = [&](int a, int pg) -> double {
         if (pg == 0) return (a == 0) ? LOG_1_MU : LOG_MU;
@@ -1172,6 +1219,7 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
         std::string pat_gt = "0/0";
         int pat_gq = 0;
         std::array<int, 3> pat_pl = {0, 0, 0};
+        int prob_ploidy = 2, mat_ploidy = 2, pat_ploidy = 2;
         bool keep = false;
         bool oriented_to_parents = false;
     };
@@ -1230,18 +1278,30 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
         double post_c_01 = -1e30, post_c_10 = -1e30;
         int map_p = 0, map_m = 0;
 
+        int pl_c = prob_col.cm.ploidy_for(rv.chrom);
+        int pl_m = has_mat ? mat_col.cm.ploidy_for(rv.chrom) : 2;
+        int pl_p = has_pat ? pat_col.cm.ploidy_for(rv.chrom) : 2;
+        bool male_chrY = (pl_c == 1 && has_pat && pl_p == 1 && (!has_mat || pl_m == 0 || gl_mat[i].dp == 0));
+        bool male_chrX = (!male_chrY && pl_c == 1 && has_mat && pl_m == 2 && gl_mat[i].dp > 0 && (!has_pat || pl_p <= 1));
+
         if (has_pat && has_mat) {
             const auto& gpat = gl_pat[i];
             const auto& gmat = gl_mat[i];
             double best_lp = -1e30;
             for (int gc = 0; gc < 4; ++gc) {
+                if (pl_c == 1 && (gc == 1 || gc == 2)) continue;
                 int a = (gc == 2 || gc == 3) ? 1 : 0;
                 int b = (gc == 1 || gc == 3) ? 1 : 0;
                 int uc = a + b;
                 for (int g_p = 0; g_p < 3; ++g_p) {
+                    if (pl_p == 1 && g_p == 1) continue;
                     for (int g_m = 0; g_m < 3; ++g_m) {
-                        double lp = ll_c[gc] + gpat.ll[g_p] + gmat.ll[g_m]
-                                  + log_trans(a, g_p) + log_trans(b, g_m)
+                        if (pl_m == 1 && g_m == 1) continue;
+                        double l_tr = 0.0;
+                        if (male_chrX)      l_tr = log_trans(b, g_m);
+                        else if (male_chrY) l_tr = log_trans(a, g_p);
+                        else                l_tr = log_trans(a, g_p) + log_trans(b, g_m);
+                        double lp = ll_c[gc] + gpat.ll[g_p] + gmat.ll[g_m] + l_tr
                                   + LOG_PI_PAR[g_p] + LOG_PI_PAR[g_m];
                         if (lp > best_lp) { best_lp = lp; map_p = g_p; map_m = g_m; }
                         post_c_unphased[uc] = log_sum_exp(post_c_unphased[uc], lp);
@@ -1256,12 +1316,14 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
             const auto& gmat = gl_mat[i];
             double best_lp = -1e30;
             for (int gc = 0; gc < 4; ++gc) {
+                if (pl_c == 1 && (gc == 1 || gc == 2)) continue;
                 int a = (gc == 2 || gc == 3) ? 1 : 0;
                 int b = (gc == 1 || gc == 3) ? 1 : 0;
                 int uc = a + b;
                 double log_pa = -1e30;
                 for (int g_p = 0; g_p < 3; ++g_p) log_pa = log_sum_exp(log_pa, log_trans(a, g_p) + LOG_PI_PAR[g_p]);
                 for (int g_m = 0; g_m < 3; ++g_m) {
+                    if (pl_m == 1 && g_m == 1) continue;
                     double lp = ll_c[gc] + gmat.ll[g_m] + log_pa + log_trans(b, g_m) + LOG_PI_PAR[g_m];
                     if (lp > best_lp) { best_lp = lp; map_m = g_m; }
                     post_c_unphased[uc] = log_sum_exp(post_c_unphased[uc], lp);
@@ -1274,12 +1336,14 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
             const auto& gpat = gl_pat[i];
             double best_lp = -1e30;
             for (int gc = 0; gc < 4; ++gc) {
+                if (pl_c == 1 && (gc == 1 || gc == 2)) continue;
                 int a = (gc == 2 || gc == 3) ? 1 : 0;
                 int b = (gc == 1 || gc == 3) ? 1 : 0;
                 int uc = a + b;
                 double log_pb = -1e30;
                 for (int g_m = 0; g_m < 3; ++g_m) log_pb = log_sum_exp(log_pb, log_trans(b, g_m) + LOG_PI_PAR[g_m]);
                 for (int g_p = 0; g_p < 3; ++g_p) {
+                    if (pl_p == 1 && g_p == 1) continue;
                     double lp = ll_c[gc] + gpat.ll[g_p] + log_trans(a, g_p) + log_pb + LOG_PI_PAR[g_p];
                     if (lp > best_lp) { best_lp = lp; map_p = g_p; }
                     post_c_unphased[uc] = log_sum_exp(post_c_unphased[uc], lp);
@@ -1294,6 +1358,7 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
             };
             double best_lp = -1e30;
             for (int gc = 0; gc < 4; ++gc) {
+                if (pl_c == 1 && (gc == 1 || gc == 2)) continue;
                 int uc = (gc == 0) ? 0 : (gc == 3 ? 2 : 1);
                 double lp = ll_c[gc] + lp_prior[gc];
                 if (lp > best_lp) { best_lp = lp; }
@@ -1305,9 +1370,10 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
 
         // Derive GT, PL, and GQ strictly from the SAME marginal posteriors -> guarantees PL[GT] == 0 always!
         int best_c_dos = 0, best_m = 0, best_p = 0;
-        fs.prob_pl = lls_to_pl(post_c_unphased, best_c_dos, fs.prob_gq);
-        if (has_mat) fs.mat_pl = lls_to_pl(post_m, best_m, fs.mat_gq);
-        if (has_pat) fs.pat_pl = lls_to_pl(post_p, best_p, fs.pat_gq);
+        fs.prob_ploidy = pl_c; fs.mat_ploidy = pl_m; fs.pat_ploidy = pl_p;
+        fs.prob_pl = lls_to_pl(post_c_unphased, best_c_dos, fs.prob_gq, pl_c);
+        if (has_mat) fs.mat_pl = lls_to_pl(post_m, best_m, fs.mat_gq, pl_m == 0 ? 2 : pl_m);
+        if (has_pat) fs.pat_pl = lls_to_pl(post_p, best_p, fs.pat_gq, pl_p == 0 ? 2 : pl_p);
 
         // Unified empirical-Bayes E-gate acceptance:
         //   - Proband call passes iff unified_gate is open, marginal dosage > 0, and read-verified posterior QUAL >= 13
@@ -1361,36 +1427,57 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
 
         // Exact complete Mendelian inheritance classification (zero ad-hoc de novo filter ladder!)
         if (has_pat || has_mat) {
-            if (has_pat && has_mat) {
-                // Check complete Mendelian transmission rules across all 27 (G_C, G_P, G_M) triples
-                bool mendelian_ok = false;
-                if (best_c_dos == 0) mendelian_ok = (best_p <= 1 && best_m <= 1);
-                else if (best_c_dos == 2) mendelian_ok = (best_p >= 1 && best_m >= 1);
-                else mendelian_ok = !((best_p == 0 && best_m == 0) || (best_p == 2 && best_m == 2));
+            if (pl_c == 1) {
+                fs.prob_gt = (best_c_dos == 2) ? "1" : "0";
+                fs.prob_ps = -1;
+            }
+            if (has_pat && pl_p == 1) fs.pat_gt = (best_p == 2) ? "1" : "0";
+            if (has_mat && pl_m == 1) fs.mat_gt = (best_m == 2) ? "1" : "0";
+            if (has_mat && pl_m == 0) { fs.mat_gt = "./."; fs.mat_gq = 0; fs.mat_pl = {0, 0, 0}; }
 
-                if (!mendelian_ok) {
-                    // Direct Bayesian de novo call: exact joint Mendelian posterior chose het child + 0/0 parents
-                    // (overcoming the 1.2e-8 germline mutation prior) with observed coverage in both parents!
-                    if (best_c_dos == 1 && best_p == 0 && best_m == 0 && map_p == 0 && map_m == 0 &&
-                        gl_pat[i].dp > 0 && gl_mat[i].dp > 0 && gl_pat[i].ad_alt == 0 && gl_mat[i].ad_alt == 0) {
-                        fs.inheritance = "DE_NOVO";
+            if (has_pat && has_mat) {
+                if (male_chrX) {
+                    bool x_mend_ok = (best_c_dos == 0) ? (best_m <= 1) : (best_m >= 1);
+                    if (!x_mend_ok) {
+                        fs.inheritance = (best_c_dos == 2 && best_m == 0 && map_m == 0 && gl_mat[i].dp > 0) ? "DE_NOVO" : "MENDELIAN_VIOLATION";
                     } else {
-                        fs.inheritance = "MENDELIAN_VIOLATION";
+                        fs.inheritance = (best_c_dos == 0) ? "UNTRANSMITTED" : "MATERNAL";
                     }
-                } else if (best_c_dos == 0) {
-                    fs.inheritance = "UNTRANSMITTED";
-                } else if (best_c_dos == 2) {
-                    fs.inheritance = "BOTH";
-                } else if (fs.oriented_to_parents && fs.prob_gt == "1|0") {
-                    fs.inheritance = "PATERNAL";
-                } else if (fs.oriented_to_parents && fs.prob_gt == "0|1") {
-                    fs.inheritance = "MATERNAL";
-                } else if (best_p >= 1 && best_m == 0) {
-                    fs.inheritance = "PATERNAL";
-                } else if (best_m >= 1 && best_p == 0) {
-                    fs.inheritance = "MATERNAL";
+                } else if (male_chrY) {
+                    bool y_mend_ok = (best_c_dos == 0) ? (best_p == 0) : (best_p >= 1);
+                    if (!y_mend_ok) {
+                        fs.inheritance = (best_c_dos == 2 && best_p == 0 && map_p == 0 && gl_pat[i].dp > 0) ? "DE_NOVO" : "MENDELIAN_VIOLATION";
+                    } else {
+                        fs.inheritance = (best_c_dos == 0) ? "UNTRANSMITTED" : "PATERNAL";
+                    }
                 } else {
-                    fs.inheritance = "BOTH";
+                    bool mendelian_ok = false;
+                    if (best_c_dos == 0) mendelian_ok = (best_p <= 1 && best_m <= 1);
+                    else if (best_c_dos == 2) mendelian_ok = (best_p >= 1 && best_m >= 1);
+                    else mendelian_ok = !((best_p == 0 && best_m == 0) || (best_p == 2 && best_m == 2));
+
+                    if (!mendelian_ok) {
+                        if (best_c_dos == 1 && best_p == 0 && best_m == 0 && map_p == 0 && map_m == 0 &&
+                            gl_pat[i].dp > 0 && gl_mat[i].dp > 0) {
+                            fs.inheritance = "DE_NOVO";
+                        } else {
+                            fs.inheritance = "MENDELIAN_VIOLATION";
+                        }
+                    } else if (best_c_dos == 0) {
+                        fs.inheritance = "UNTRANSMITTED";
+                    } else if (best_c_dos == 2) {
+                        fs.inheritance = "BOTH";
+                    } else if (fs.oriented_to_parents && fs.prob_gt == "1|0") {
+                        fs.inheritance = "PATERNAL";
+                    } else if (fs.oriented_to_parents && fs.prob_gt == "0|1") {
+                        fs.inheritance = "MATERNAL";
+                    } else if (best_p >= 1 && best_m == 0) {
+                        fs.inheritance = "PATERNAL";
+                    } else if (best_m >= 1 && best_p == 0) {
+                        fs.inheritance = "MATERNAL";
+                    } else {
+                        fs.inheritance = "BOTH";
+                    }
                 }
             } else if (has_mat) {
                 bool mend_ok = !((best_c_dos == 2 && best_m == 0) || (best_c_dos == 0 && best_m == 2));
@@ -1467,22 +1554,27 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
             if (ra != rb) return ra > rb;
             return a < b;
         });
-        struct KeptSV { int tid; int64_t pos0; std::string svtype; int hap_mask; };
-        std::vector<KeptSV> kept_svs;
+        struct KeptSV { int64_t pos0; std::string svtype; int hap_mask; };
+        std::map<std::pair<int, int64_t>, std::vector<KeptSV>> kept_bins;
         for (size_t idx : sv_idxs) {
             const auto& rv = cands[idx];
             const auto& fs = finals[idx];
-            int hmask = (fs.prob_gt == "1|1" || fs.prob_gt == "1/1") ? 3 : (fs.prob_gt == "1|0" ? 1 : (fs.prob_gt == "0|1" ? 2 : 3));
+            int hmask = (fs.prob_gt == "1|1" || fs.prob_gt == "1/1" || fs.prob_gt == "1") ? 3 : (fs.prob_gt == "1|0" ? 1 : (fs.prob_gt == "0|1" ? 2 : 3));
             bool clash = false;
             int nearby_cnt = 0;
-            for (const auto& k : kept_svs) {
-                if (k.tid == rv.tid && k.svtype == rv.svtype && std::abs(k.pos0 - rv.pos0) <= 150) {
-                    ++nearby_cnt;
-                    if ((k.hap_mask & hmask) != 0) { clash = true; break; }
+            int64_t b0 = rv.pos0 / 300;
+            for (int64_t bk = b0 - 1; bk <= b0 + 1 && !clash; ++bk) {
+                auto bit = kept_bins.find({rv.tid, bk});
+                if (bit == kept_bins.end()) continue;
+                for (const auto& k : bit->second) {
+                    if (k.svtype == rv.svtype && std::abs(k.pos0 - rv.pos0) <= 150) {
+                        ++nearby_cnt;
+                        if ((k.hap_mask & hmask) != 0) { clash = true; break; }
+                    }
                 }
             }
             if (clash || nearby_cnt >= 2) finals[idx].keep = false;
-            else kept_svs.push_back({rv.tid, rv.pos0, rv.svtype, hmask});
+            else kept_bins[{rv.tid, b0}].push_back({rv.pos0, rv.svtype, hmask});
         }
     }
 
@@ -1510,7 +1602,7 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
 
     std::ostringstream hdr_ss;
     hdr_ss << "##fileformat=VCFv4.3\n";
-    hdr_ss << "##source=CHIASM-TrioJoint-v1.3.0\n";
+    hdr_ss << "##source=CHIASM-TrioJoint-v1.4.0\n";
     for (size_t t = 0; t < ref_names.size(); ++t) {
         hdr_ss << "##contig=<ID=" << ref_names[t] << ",length=" << ref_seqs[t].size() << ">\n";
     }
@@ -1652,19 +1744,19 @@ inline TrioJointSummary run_trio_joint_call(const TrioJointConfig& cfg) {
         bool emit_ps = (fs.prob_ps > 0 && fs.prob_gt.find('|') != std::string::npos);
         ls << "\t" << (emit_ps ? "GT:GQ:DP:AD:PL:PS" : "GT:GQ:DP:AD:PL") << "\t";
         ls << fs.prob_gt << ":" << fs.prob_gq << ":" << gp.dp << ":" << gp.ad_ref << "," << gp.ad_alt
-           << ":" << fs.prob_pl[0] << "," << fs.prob_pl[1] << "," << fs.prob_pl[2];
+           << ":" << fs.prob_pl[0] << "," << (fs.prob_ploidy == 1 ? std::to_string(fs.prob_pl[2]) : (std::to_string(fs.prob_pl[1]) + "," + std::to_string(fs.prob_pl[2])));
         if (emit_ps) ls << ":" << fs.prob_ps;
 
         if (has_mat) {
             const auto& gm = gl_mat[i];
             ls << "\t" << fs.mat_gt << ":" << fs.mat_gq << ":" << gm.dp << ":" << gm.ad_ref << "," << gm.ad_alt
-               << ":" << fs.mat_pl[0] << "," << fs.mat_pl[1] << "," << fs.mat_pl[2];
+               << ":" << fs.mat_pl[0] << "," << (fs.mat_ploidy == 1 ? std::to_string(fs.mat_pl[2]) : (std::to_string(fs.mat_pl[1]) + "," + std::to_string(fs.mat_pl[2])));
             if (emit_ps) ls << ":.";
         }
         if (has_pat) {
             const auto& gf = gl_pat[i];
             ls << "\t" << fs.pat_gt << ":" << fs.pat_gq << ":" << gf.dp << ":" << gf.ad_ref << "," << gf.ad_alt
-               << ":" << fs.pat_pl[0] << "," << fs.pat_pl[1] << "," << fs.pat_pl[2];
+               << ":" << fs.pat_pl[0] << "," << (fs.pat_ploidy == 1 ? std::to_string(fs.pat_pl[2]) : (std::to_string(fs.pat_pl[1]) + "," + std::to_string(fs.pat_pl[2])));
             if (emit_ps) ls << ":.";
         }
         ls << "\n";
